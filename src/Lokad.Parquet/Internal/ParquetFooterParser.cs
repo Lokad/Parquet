@@ -1282,7 +1282,11 @@ internal static class ParquetFooterParser
         static string? GetUnsupportedReason(ParquetSchemaElement element)
         {
             if (element.ParentOrdinal != 0)
-                return "Nested leaves are outside the Core 0.1 profile.";
+                return element.PhysicalType == ParquetPhysicalType.ByteArray &&
+                    element.MaximumRepetitionLevel == 1 && element.MaximumDefinitionLevel <= byte.MaxValue &&
+                    element.Repetition is ParquetRepetition.Required or ParquetRepetition.Optional
+                    ? null
+                    : "Only nested BYTE_ARRAY leaves with one repeated ancestor are readable.";
             if (element.Repetition is not (ParquetRepetition.Required or ParquetRepetition.Optional))
                 return "The repetition mode is outside the Core 0.1 profile.";
             if (element.MaximumRepetitionLevel != 0)
@@ -1354,8 +1358,10 @@ internal static class ParquetFooterParser
                 throw new ParquetFormatException("A column-chunk path does not match the schema leaf order.", ParquetErrorLocation.AtChunk(footerOffset, rowGroupOrdinal, columnOrdinal));
             if (metadata.TypeCode != column.SchemaElement.PhysicalTypeCode)
                 throw new ParquetFormatException("A column-chunk physical type does not match the schema.", ParquetErrorLocation.AtChunk(footerOffset, rowGroupOrdinal, columnOrdinal));
-            if (column.IsReadable && valueCount != rowCount)
+            if (column.IsReadable && column.SchemaElement.MaximumRepetitionLevel == 0 && valueCount != rowCount)
                 throw new ParquetFormatException("A flat column-chunk value count does not match its row group.", ParquetErrorLocation.AtChunk(footerOffset, rowGroupOrdinal, columnOrdinal));
+            if (column.IsReadable && column.SchemaElement.MaximumRepetitionLevel != 0 && valueCount < rowCount)
+                throw new ParquetFormatException("A repeated column chunk has fewer entries than rows.", ParquetErrorLocation.AtChunk(footerOffset, rowGroupOrdinal, columnOrdinal));
 
             if (chunk.FilePath is null)
             {

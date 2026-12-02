@@ -185,6 +185,55 @@ public sealed class ParquetBinaryColumnBatch : ParquetColumnBatch
     }
 }
 
+/// <summary>A byte-array leaf under one repeated ancestor, aligned by logical row.</summary>
+public sealed class ParquetRepeatedBinaryColumnBatch : ParquetColumnBatch
+{
+    private readonly ReadOnlyMemory<int> _rowOffsets;
+    private readonly ReadOnlyMemory<byte> _definitionLevels;
+    private readonly ReadOnlyMemory<int> _valueOffsets;
+    private readonly ReadOnlyMemory<byte> _payload;
+
+    internal ParquetRepeatedBinaryColumnBatch(
+        BatchLifetime lifetime,
+        ParquetColumn column,
+        ParquetValidity validity,
+        ReadOnlyMemory<int> rowOffsets,
+        ReadOnlyMemory<byte> definitionLevels,
+        ReadOnlyMemory<int> valueOffsets,
+        ReadOnlyMemory<byte> payload)
+        : base(lifetime, column, rowOffsets.Length - 1, validity)
+    {
+        _rowOffsets = rowOffsets;
+        _definitionLevels = definitionLevels;
+        _valueOffsets = valueOffsets;
+        _payload = payload;
+    }
+
+    /// <summary>Gets the entry boundary for each row and a final sentinel. The view is invalid after disposal.</summary>
+    public ReadOnlyMemory<int> RowOffsets
+    {
+        get { Lifetime.ThrowIfDisposed(); return _rowOffsets; }
+    }
+
+    /// <summary>Gets one wire definition level per entry, including null and empty markers. The view is invalid after disposal.</summary>
+    public ReadOnlyMemory<byte> DefinitionLevels
+    {
+        get { Lifetime.ThrowIfDisposed(); return _definitionLevels; }
+    }
+
+    /// <summary>Gets the payload byte boundary for each entry and a final sentinel. The view is invalid after disposal.</summary>
+    public ReadOnlyMemory<int> ValueOffsets
+    {
+        get { Lifetime.ThrowIfDisposed(); return _valueOffsets; }
+    }
+
+    /// <summary>Gets the concatenated physical values. Only entries at the schema's maximum definition level have a value. The view is invalid after disposal.</summary>
+    public ReadOnlyMemory<byte> Payload
+    {
+        get { Lifetime.ThrowIfDisposed(); return _payload; }
+    }
+}
+
 /// <summary>A fixed-length byte-array column.</summary>
 public sealed class ParquetFixedLengthByteArrayColumnBatch : ParquetColumnBatch
 {

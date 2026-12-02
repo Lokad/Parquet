@@ -205,6 +205,11 @@ type sealed class Lokad.Parquet.ParquetReaderOptions : System.Object
   property System.Int32 MaximumThriftDepth { get; init; }
   property System.Int32 MaximumUncompressedPageBytes { get; init; }
   property System.Int32 MaximumValuesPerPage { get; init; }
+type sealed class Lokad.Parquet.ParquetRepeatedBinaryColumnBatch : Lokad.Parquet.ParquetColumnBatch
+  property System.ReadOnlyMemory<System.Byte> DefinitionLevels { get; }
+  property System.ReadOnlyMemory<System.Byte> Payload { get; }
+  property System.ReadOnlyMemory<System.Int32> RowOffsets { get; }
+  property System.ReadOnlyMemory<System.Int32> ValueOffsets { get; }
 type enum Lokad.Parquet.ParquetRepetition
   enum Required = 0
   enum Optional = 1

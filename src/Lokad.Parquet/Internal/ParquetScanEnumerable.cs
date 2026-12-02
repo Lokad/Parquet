@@ -152,9 +152,9 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 if (chunk.HasCryptoMetadata || chunk.HasEncryptedMetadata || file.Metadata.IsEncrypted)
                     throw new ParquetUnsupportedFeatureException(
                         "Encrypted column chunks are unsupported.", ParquetErrorLocation.AtRowGroupColumn(plan.RowGroup.Ordinal, ordinal));
-                if (chunk.CompressionCodec is not ParquetCompressionCodec.Uncompressed and not ParquetCompressionCodec.Snappy)
+                if (!PageCompression.IsSupported(chunk.CompressionCodec))
                     throw new ParquetUnsupportedFeatureException(
-                        "This scan path currently requires an uncompressed or Snappy column chunk.", ParquetErrorLocation.AtRowGroupColumn(plan.RowGroup.Ordinal, ordinal));
+                        "The column chunk compression codec is unsupported on this target framework.", ParquetErrorLocation.AtRowGroupColumn(plan.RowGroup.Ordinal, ordinal));
             }
         }
     }
@@ -234,6 +234,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private readonly ParquetScanMemoryBudget _memoryBudget;
         private readonly PooledArrayOwnerCache<byte> _pagePayloadCache;
         private readonly ScanLifetimeOwnership _lifetimeOwnership;
+        private readonly int _repeatedDefinition;
+        private readonly int _outerDefinition;
 
         private int _planIndex = -1;
         private ScanRowGroup _plan;
@@ -243,6 +245,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private long _expectedDataPageOffset;
         private long _chunkEnd;
         private long _rowsSeenInGroup;
+        private long _entriesSeenInGroup;
         private long _accumulatedUncompressedBytes;
         private int _pageOrdinal;
         // Fixed-width raw payload lease: an owned pool buffer or borrowed immutable memory. Kind distinguishes empty borrowed from none.
@@ -252,6 +255,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private PageValidityState _pageValidity;
         private PooledArrayOwner<int>? _pageBinaryOffsets;
         private PooledArrayOwner<byte>? _pageBinaryPayload;
+        private RepeatedBinaryPage? _pageRepeatedBinary;
         private PooledArrayOwner<byte>? _pageFixedPayload;
         private int _pageFixedWidth;
         private int _pagePayloadSliceRows;
@@ -286,6 +290,21 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             _pagePayloadCache = services.File.PagePayloadCache;
             _lifetimeOwnership = lifetimeOwnership;
             _column = column;
+            if (column.SchemaElement.MaximumRepetitionLevel == 1)
+            {
+                var element = column.SchemaElement;
+                var elements = services.File.Metadata.Schema.Elements;
+                while (element.ParentOrdinal is int parent && parent != 0)
+                {
+                    if (element.Repetition == ParquetRepetition.Repeated)
+                        _repeatedDefinition = element.MaximumDefinitionLevel;
+                    element = elements[parent];
+                }
+                if (element.Repetition == ParquetRepetition.Repeated)
+                    _repeatedDefinition = element.MaximumDefinitionLevel;
+                if (element.Repetition == ParquetRepetition.Optional)
+                    _outerDefinition = element.MaximumDefinitionLevel;
+            }
             _dictionaryDecoder = new ScanDictionaryDecoder(column, services.File.CacheProvider);
             _rowGroups = rowGroups;
             if (lifetimeOwnership == ScanLifetimeOwnership.Coordinator)
@@ -335,7 +354,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 while (true)
                 {
                     if ((_pagePayloadLease.HasPayload || _pageValues.HasValues ||
-                        _pageBinaryOffsets is not null || _pageFixedPayload is not null) &&
+                        _pageBinaryOffsets is not null || _pageFixedPayload is not null || _pageRepeatedBinary is not null) &&
                         TryCreateBatchFromPage(out var batch))
                     {
                         // Pre-publication boundary: a token cancelled during decoding must
@@ -362,6 +381,9 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             throw new ParquetFormatException("A column chunk contains trailing pages or bytes after its declared rows.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
                         if (_planIndex >= 0 && _accumulatedUncompressedBytes != _plan.RowGroup.Columns[_column.Ordinal].TotalUncompressedSize)
                             throw new ParquetFormatException("Decoded page sizes do not match the column-chunk uncompressed total.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
+                        if (_planIndex >= 0 && _repeatedDefinition != 0 &&
+                            _entriesSeenInGroup != _plan.RowGroup.Columns[_column.Ordinal].ValueCount)
+                            throw PageFormat("Repeated page entry counts do not match their column chunk.");
 
                         if (!MoveToNextRowGroup())
                         {
@@ -408,6 +430,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     _expectedDataPageOffset = chunk.DataPageOffset;
                     _chunkEnd = checked(_pageOffset + chunk.TotalCompressedSize);
                     _rowsSeenInGroup = 0;
+                    _entriesSeenInGroup = 0;
                     _accumulatedUncompressedBytes = 0;
                     _pageOrdinal = 0;
                     _seenDataPage = false;
@@ -507,7 +530,9 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     throw new ParquetUnsupportedFeatureException("The data-page value encoding is unsupported.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
                 if (preflightValueCount > _file.Options.MaximumValuesPerPage)
                     throw new ParquetLimitExceededException("A data page exceeds the configured value-count limit.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
-                if (preflightValueCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
+                if (_repeatedDefinition != 0 && preflightValueCount > preflightChunk.ValueCount - _entriesSeenInGroup)
+                    throw PageFormat("Repeated data pages contain more entries than the column chunk declares.");
+                if (_repeatedDefinition == 0 && preflightValueCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
                     throw new ParquetFormatException(
                         "Data pages contain more rows than the row group declares.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
                 if (!_seenDataPage && !_dictionaryDecoder.HasDictionary && preflightDictionaryOffset.HasValue)
@@ -523,7 +548,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     (int)ParquetEncoding.RunLengthDictionary;
                 if (preflightDictionaryEncoded && !_dictionaryDecoder.HasDictionary)
                     throw PageFormat("A dictionary-encoded data page has no preceding dictionary page.");
-                if (_column.SchemaElement.Repetition == ParquetRepetition.Optional &&
+                if (_repeatedDefinition == 0 && _column.SchemaElement.Repetition == ParquetRepetition.Optional &&
                     preflightHeader.PageType == ValidatedPageType.DataV1 &&
                     preflightHeader.DataV1.DefinitionEncodingCode != (int)ParquetEncoding.RunLength)
                 {
@@ -536,7 +561,12 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 if (preflightHeader.PageType == ValidatedPageType.DataV2)
                 {
                     var preflightV2 = preflightHeader.DataV2;
-                    if (_column.SchemaElement.Repetition == ParquetRepetition.Required)
+                    if (_repeatedDefinition != 0)
+                    {
+                        if (preflightV2.RowCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
+                            throw PageFormat("A repeated V2 page exceeds the row group row count.");
+                    }
+                    else if (_column.SchemaElement.Repetition == ParquetRepetition.Required)
                     {
                         DefinitionLevelCodec.ValidateRequiredV2(preflightV2, preflightValueCount, CurrentPageLocation());
                     }
@@ -595,6 +625,9 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 var plan = PreflightPageHeader(header, parsed.HeaderByteCount);
 
                 var pageValueCount = plan.ValueCount;
+                if (_repeatedDefinition != 0 && header.PageType == ValidatedPageType.DataV1 && nextPageOffset != _chunkEnd)
+                    throw new ParquetUnsupportedFeatureException(
+                        "Repeated Data Page V1 requires one data page per column chunk.", CurrentPageLocation());
                 var selectedStart = _plan.StartInGroup;
                 var selectedEnd = checked(selectedStart + _plan.Count);
                 var pageStartInGroup = _rowsSeenInGroup;
@@ -602,6 +635,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 var overlapStart = Math.Max(pageStartInGroup, selectedStart);
                 var overlapEnd = Math.Min(pageEndInGroup, selectedEnd);
                 if ((header.PageType is ValidatedPageType.DataV1 or ValidatedPageType.DataV2) &&
+                    _repeatedDefinition == 0 &&
                     _column.SchemaElement.Repetition == ParquetRepetition.Required &&
                     overlapEnd <= overlapStart)
                 {
@@ -687,7 +721,18 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     {
                         _seenDataPage = true;
                         var valueCount = plan.ValueCount;
-                        if (plan.DictionaryEncoded)
+                        var rowCount = valueCount;
+                        if (_repeatedDefinition != 0)
+                        {
+                            _pageRepeatedBinary = RepeatedBinaryPage.Decode(header, decodedMemory.Span, valueCount,
+                                _column.SchemaElement.MaximumDefinitionLevel, _repeatedDefinition, plan.DictionaryEncoded,
+                                _dictionaryDecoder, _file.Options, _memoryBudget, CurrentPageLocation(), _cancellationToken);
+                            rowCount = _pageRepeatedBinary.Rows.Length - 1;
+                            if (rowCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
+                                throw PageFormat("Repeated data pages contain more rows than the row group declares.");
+                            _entriesSeenInGroup += valueCount;
+                        }
+                        else if (plan.DictionaryEncoded)
                         {
                             _dictionaryDecoder.ExpandDataPage(header, decodedMemory.Span, valueCount, plan.PhysicalType, _file.Options, _memoryBudget, ref _pageValues, ref _pageValidity, ref _pageBinaryOffsets, ref _pageBinaryPayload, ref _pageFixedPayload, ref _pageFixedWidth, CurrentPageLocation(), _cancellationToken);
                         }
@@ -768,10 +813,10 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         // A sliced fixed-binary page decodes only its selected rows, so
                         // downstream batching runs in slice coordinates while the group
                         // cursor still advances past the whole page.
-                        _pageValueCount = slicedFixedPage ? sliceRowCount : valueCount;
+                        _pageValueCount = slicedFixedPage ? sliceRowCount : rowCount;
                         _pageValueIndex = 0;
                         _pageRowOffset = slicedFixedPage ? checked(_rowsSeenInGroup + sliceStartRow) : _rowsSeenInGroup;
-                        _rowsSeenInGroup = checked(_rowsSeenInGroup + valueCount);
+                        _rowsSeenInGroup = checked(_rowsSeenInGroup + rowCount);
                         _pageOffset = nextPageOffset;
                         _pageOrdinal++;
                     }
@@ -819,6 +864,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                                 candidate, sourceIndex, count, sizeof(float), PlainDecoder.DecodeFloat),
                             ParquetPhysicalType.Double => CreatePrimitiveBatch<double>(
                                 candidate, sourceIndex, count, sizeof(double), PlainDecoder.DecodeDouble),
+                            ParquetPhysicalType.ByteArray when _pageRepeatedBinary is not null =>
+                                CreateRepeatedBinaryBatch(_pageRepeatedBinary, candidate, sourceIndex, count),
                             ParquetPhysicalType.ByteArray => CreateBinaryBatch(
                                 candidate, sourceIndex, ref emittedCount),
                             ParquetPhysicalType.FixedLengthByteArray => CreateFixedLengthByteArrayBatch(
@@ -833,6 +880,55 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     {
                         count = (count + 1) >> 1;
                     }
+                }
+            }
+
+            DecodedColumnBatch CreateRepeatedBinaryBatch(RepeatedBinaryPage page, long candidate, int sourceIndex, int count)
+            {
+                var lifetime = new BatchLifetime();
+                var rowOffsets = page.Rows.Span;
+                var levels = page.Definitions.Span;
+                var valueOffsets = page.Values.Span;
+                if (valueOffsets[rowOffsets[sourceIndex + count]] - valueOffsets[rowOffsets[sourceIndex]] >
+                    _file.Options.MaximumBinaryBatchBytes)
+                    throw new ParquetLimitExceededException("A repeated binary batch exceeds the configured binary batch limit.", CurrentPageLocation());
+                var owners = new IDisposable[5];
+                var ownerCount = 0;
+                try
+                {
+                    ReadOnlyMemory<byte> rowValidity = ReadOnlyMemory<byte>.Empty;
+                    if (_outerDefinition != 0)
+                    {
+                        for (var index = 0; index < count; index++)
+                        {
+                            if ((index & 1023) == 0)
+                                _cancellationToken.ThrowIfCancellationRequested();
+                            if (levels[rowOffsets[sourceIndex + index]] >= _outerDefinition)
+                                continue;
+                            var bitmap = PooledArrayOwner<byte>.Rent((count + 7) / 8, _memoryBudget);
+                            owners[ownerCount++] = bitmap;
+                            bitmap.Memory.Span.Clear();
+                            for (var row = 0; row < count; row++)
+                            {
+                                if ((row & 1023) == 0)
+                                    _cancellationToken.ThrowIfCancellationRequested();
+                                if (levels[rowOffsets[sourceIndex + row]] >= _outerDefinition)
+                                    bitmap.Memory.Span[row >> 3] |= (byte)(1 << (row & 7));
+                            }
+                            rowValidity = bitmap.Memory;
+                            break;
+                        }
+                    }
+                    var validity = new ParquetValidity(lifetime, count, rowValidity, rowValidity.IsEmpty);
+                    var column = RepeatedBinaryPage.CopySlice(_column, page.Rows, page.Definitions, page.Values, page.Payload,
+                        sourceIndex, count, lifetime, validity, _memoryBudget, owners, ref ownerCount, _cancellationToken);
+                    return new DecodedColumnBatch(checked(_plan.RowGroup.RowOffset + candidate), _plan.RowGroup.Ordinal,
+                        candidate, count, column, lifetime, owners);
+                }
+                catch
+                {
+                    try { OwnerDisposal.DisposeAll(owners); } catch (Exception) { }
+                    throw;
                 }
             }
 
@@ -1991,6 +2087,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             _pageBinaryOffsets = null;
             OwnerDisposal.Dispose(_pageBinaryPayload, ref failure);
             _pageBinaryPayload = null;
+            OwnerDisposal.Dispose(_pageRepeatedBinary, ref failure);
+            _pageRepeatedBinary = null;
             OwnerDisposal.Dispose(_pageFixedPayload, ref failure);
             _pageFixedPayload = null;
             _pageFixedWidth = 0;
@@ -2117,7 +2215,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     {
                         try
                         {
-                            decodedPayload = DecodeCompressedV2Payload(header, compressedMemory.Span);
+                            decodedPayload = DecodeCompressedV2Payload(header, codec, compressedMemory.Span);
                         }
                         catch (ParquetFormatException exception) when (exception.RowGroupOrdinal is null)
                         {
@@ -2148,13 +2246,19 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             }
                             break;
                         case ParquetCompressionCodec.Snappy:
+                        case ParquetCompressionCodec.Zstandard:
                             decodedPayload = PooledArrayOwner<byte>.Rent(header.UncompressedSize, _memoryBudget);
                             try
                             {
-                                SnappyBlockDecoder.Decompress(
-                                    compressedMemory.Span,
-                                    decodedPayload.Memory.Span,
-                                    _cancellationToken);
+                                if (codec == ParquetCompressionCodec.Snappy)
+                                    SnappyBlockDecoder.Decompress(compressedMemory.Span, decodedPayload.Memory.Span, _cancellationToken);
+                                else
+                                    PageCompression.DecodeZstandard(
+                                        compressedMemory.Span,
+                                        decodedPayload.Memory.Span,
+                                        _file.Options.MaximumUncompressedPageBytes,
+                                        _cancellationToken,
+                                        ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
                             }
                             catch (ParquetFormatException exception) when (exception.RowGroupOrdinal is null)
                             {
@@ -2188,7 +2292,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
 
         // Validates the V2 level section and reports whether the value section is
         // stored uncompressed, in which case the serialized payload is reused
-        // without copying. Snappy value sections still need output storage.
+        // without copying. Compressed value sections still need output storage.
         private bool V2ValueSectionIsUncompressed(
         ValidatedPageHeader header,
         ParquetCompressionCodec? codec,
@@ -2203,7 +2307,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 throw new ParquetFormatException("A V2 level section exceeds its page payload.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
             if (!v2.IsCompressed || codec == ParquetCompressionCodec.Uncompressed)
                 return true;
-            if (codec == ParquetCompressionCodec.Snappy)
+            if (PageCompression.IsSupported(codec))
                 return false;
             throw new ParquetUnsupportedFeatureException("The V2 value-section compression codec is unsupported.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
 
@@ -2211,6 +2315,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
 
         private PooledArrayOwner<byte> DecodeCompressedV2Payload(
         ValidatedPageHeader header,
+        ParquetCompressionCodec? codec,
         ReadOnlySpan<byte> serializedPayload)
         {
             _cancellationToken.ThrowIfCancellationRequested();
@@ -2221,10 +2326,15 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             try
             {
                 serializedPayload[..levelByteCount].CopyTo(decoded.Memory.Span);
-                SnappyBlockDecoder.Decompress(
-                    serializedPayload[levelByteCount..],
-                    decoded.Memory.Span[levelByteCount..],
-                    _cancellationToken);
+                if (codec == ParquetCompressionCodec.Snappy)
+                    SnappyBlockDecoder.Decompress(serializedPayload[levelByteCount..], decoded.Memory.Span[levelByteCount..], _cancellationToken);
+                else
+                    PageCompression.DecodeZstandard(
+                        serializedPayload[levelByteCount..],
+                        decoded.Memory.Span[levelByteCount..],
+                        _file.Options.MaximumUncompressedPageBytes,
+                        _cancellationToken,
+                        ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
                 var result = decoded;
                 decoded = null;
                 return result;

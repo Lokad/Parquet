@@ -36,6 +36,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
         private readonly ParquetScanEnumerable.ColumnCursor[] _enumerators;
         private readonly DecodedColumnBatch?[] _sourceBatches;
         private readonly int[] _sourceOffsets;
+        private readonly int _ownerCapacity;
         private readonly ParquetScanMemoryBudget _memoryBudget;
         private readonly PooledArrayOwnerCache<byte> _pagePayloadCache;
         private readonly CancellationTokenSource? _userLinkedCancellation;
@@ -102,6 +103,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 for (var index = 0; index < ordinals.Length; index++)
                 {
                     var column = file.Metadata.Schema.Columns[ordinals[index]];
+                    _ownerCapacity += column.SchemaElement.MaximumRepetitionLevel == 0 ? 3 : 5;
                     _enumerators[index] = new ParquetScanEnumerable.ColumnCursor(
                         new ParquetScanEnumerable.ScanCursorServices(file, options),
                         column,
@@ -379,7 +381,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 sourceBatchDisposition = SourceBatchDisposition.Retained;
                 // Misaligned page boundaries require fresh aligned buffers owned solely by the projected batch.
                 var lifetime = new BatchLifetime();
-                var ownerStore = new IDisposable[_sourceBatches.Length * 3];
+                var ownerStore = new IDisposable[_ownerCapacity];
                 var ownerCount = 0;
                 var columns = new ParquetColumnBatch[_sourceBatches.Length];
                 var transferredAny = false;
@@ -459,6 +461,9 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                     ParquetPrimitiveColumnBatch<float> typed => CopyPrimitive(typed, sourceOffset, rowCount, validity, lifetime, ownerStore, ref ownerCount),
                     ParquetPrimitiveColumnBatch<double> typed => CopyPrimitive(typed, sourceOffset, rowCount, validity, lifetime, ownerStore, ref ownerCount),
                     ParquetBinaryColumnBatch binary => CopyBinary(binary, sourceOffset, rowCount, validity, lifetime, ownerStore, ref ownerCount),
+                    ParquetRepeatedBinaryColumnBatch repeated => RepeatedBinaryPage.CopySlice(
+                        repeated.Column, repeated.RowOffsets, repeated.DefinitionLevels, repeated.ValueOffsets, repeated.Payload,
+                        sourceOffset, rowCount, lifetime, validity, _memoryBudget, ownerStore, ref ownerCount, _cancellationToken),
                     ParquetFixedLengthByteArrayColumnBatch fixedBytes =>
                         CopyFixed(fixedBytes, sourceOffset, rowCount, validity, lifetime, ownerStore, ref ownerCount),
                     _ => throw new ParquetUnsupportedFeatureException("A projected batch representation is unsupported."),

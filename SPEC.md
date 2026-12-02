@@ -37,8 +37,9 @@ introduced in the first preview and supported by the current package.
 ### 2.2 Memory-safe managed implementation and dependencies
 
 - Each shipped target MUST depend only on its .NET standard libraries.
-- The shipped package MUST NOT use native libraries, P/Invoke, COM, external
-  processes, runtime-downloaded codecs, or direct unmanaged heap allocation.
+- The shipped package MUST NOT directly load or invoke native libraries, use
+  P/Invoke, use COM, launch external processes, download codecs, or allocate
+  unmanaged memory. Standard .NET APIs may use the runtime's own implementation.
 - Every shipped source file MUST compile with `AllowUnsafeBlocks=false`.
 - C# `unsafe`, pointer types, `fixed`, pinning, `GCHandle`,
   `System.Runtime.CompilerServices.Unsafe`, `MemoryMarshal`,
@@ -151,7 +152,15 @@ The core profile is intentionally sufficient to validate the public API,
 ownership model, projected scan architecture, and common flat-file path without
 making broader compatibility a prerequisite.
 
-### 4.2 Compatibility expansion
+### 4.2 Additional reader support
+
+- .NET 11 reads Zstandard-compressed dictionary and data pages through
+  `System.IO.Compression.ZstandardDecoder`. Zstandard is unsupported on .NET 10.
+- Both targets read nested `BYTE_ARRAY` leaves with one repeated group
+  ancestor and a required or optional leaf. The caller projects the leaf
+  descriptor and receives row offsets, raw definition levels, value offsets,
+  and contiguous payload bytes. Data Page V1 requires one data page per
+  repeated column chunk. Data Page V2 supports multiple row-aligned pages.
 
 After Core 0.1, support MAY expand based on real interoperable files,
 independent fixtures, security analysis, and benchmark evidence. Candidate
@@ -159,7 +168,7 @@ expansions include:
 
 - INT96 physical values and explicitly named legacy timestamp conventions;
 - delta encodings and byte-stream split;
-- GZIP, Brotli, Zstandard, and LZ4_RAW;
+- GZIP, Brotli, and LZ4_RAW;
 - exact convenience views for temporal, decimal, UUID, and FLOAT16 logical
   types;
 - typed statistics; and
@@ -171,8 +180,7 @@ document. Presence in this list is not a schedule or compatibility guarantee.
 ### 4.3 Scope exclusions
 
 - Appending, updating, or repairing Parquet files.
-- Nested groups, structs, lists, maps, repeated primitive columns, or any
-  column with a maximum repetition level greater than zero.
+- Nested projections outside the repeated binary leaf profile in §4.2.
 - Object serialization or deserialization.
 - Schema inference across multiple files or schema merging.
 - Predicate expression evaluation.
@@ -198,6 +206,12 @@ the root message:
 - `REQUIRED` leaves have maximum definition level zero.
 - `OPTIONAL` leaves have maximum definition level one.
 - Maximum repetition level MUST be zero.
+
+The repeated binary profile preserves each wire entry, including null and
+empty structural markers. A repetition level of zero begins a row. A level of
+one extends the repeated group in that row. The repeated group must be
+defined in both entries. A physical value exists only at the leaf's maximum
+definition level.
 
 The metadata model MUST preserve the complete schema tree even when some nodes
 are unsupported. Every leaf descriptor MUST report whether it is readable by
@@ -310,7 +324,7 @@ data pages at the computed page end; every other offset mismatch is malformed.
 |---|---|---|
 | `PLAIN` | All Core 0.1 physical types | Core 0.1 |
 | `PLAIN_DICTIONARY` | Legacy dictionary marker | Core 0.1 |
-| `RLE` / bit-packing hybrid | Definition levels and dictionary indices (boolean values are `PLAIN` only in Core 0.1) | Core 0.1 |
+| `RLE` / bit-packing hybrid | Definition levels, supported repetition levels, and dictionary indices (boolean values are `PLAIN` only in Core 0.1) | Core 0.1 and §4.2 |
 | `RLE_DICTIONARY` | Dictionary indices | Core 0.1 |
 | `DELTA_BINARY_PACKED` | `INT32`, `INT64` | Expansion |
 | `DELTA_LENGTH_BYTE_ARRAY` | `BYTE_ARRAY` | Expansion |
@@ -342,8 +356,10 @@ produces exactly the expected number of physical values. It MUST reject:
 
 A final bit-packed run is padded to a multiple of eight values as defined by parquet-format; its padding values MUST be ignored. Any wider overlong run, any overlong intermediate run, and any final run that is not minimal or does not consume the payload exactly MUST be rejected.
 
-Definition levels MUST produce exactly the page's logical row count. The
-number of physical values MUST equal the number of defined values.
+Definition levels MUST produce exactly the page's entry count. Flat pages have
+one entry per row. Repeated pages derive their row count from repetition
+levels and validate the declared V2 row and null counts. The number of
+physical values MUST equal the number of fully defined entries.
 
 ### 6.3 Compression codecs
 
@@ -353,7 +369,7 @@ number of physical values MUST equal the number of defined values.
 | `SNAPPY` | Managed bounded block decoder | Core 0.1 |
 | `GZIP` | BCL; concatenated-member behavior must be explicit | Expansion |
 | `BROTLI` | BCL | Expansion |
-| `ZSTD` | Managed bounded decoder required | Expansion |
+| `ZSTD` | Bounded BCL decoder. One complete frame per compressed section | .NET 11 |
 | `LZ4_RAW` | Managed bounded block decoder required | Expansion |
 | `LZO` | None | Unsupported |
 | Deprecated Hadoop `LZ4` | None | Unsupported |
@@ -539,6 +555,15 @@ all-valid state and MUST NOT allocate a validity bitmap.
 
 A null binary value has equal adjacent offsets. An empty non-null value may
 also have equal offsets and is distinguished by validity.
+
+For a repeated binary leaf, `ParquetRepeatedBinaryColumnBatch.RowOffsets`
+has one boundary per row and a final sentinel. `DefinitionLevels` has one
+byte per wire entry. `ValueOffsets` has one boundary per entry and a final
+sentinel. Both offsets arrays start at zero. Equal value offsets describe
+either an absent value or a present zero-length value, as determined by
+the definition level. Row validity describes whether the outermost field
+is present. For one value, use its adjacent value offsets to slice
+`Payload`. Both offsets and validity follow the batch lifetime.
 
 `FIXED_LEN_BYTE_ARRAY` exposes one contiguous payload plus its positive type
 width. Its payload length is exactly `checked(RowCount * TypeWidth)`.

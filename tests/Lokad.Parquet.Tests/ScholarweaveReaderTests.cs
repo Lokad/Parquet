@@ -1,0 +1,252 @@
+using System.Buffers.Binary;
+#if NET11_0_OR_GREATER
+using System.IO.Compression;
+#endif
+
+namespace Lokad.Parquet.Tests;
+
+public sealed class ScholarweaveReaderTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RepeatedBinaryRemainsRowAlignedAndPreservesWireDefinitionLevels(bool v2)
+    {
+        using var pool = new PoolTracker();
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2, malformed: false, zstandard: false, trailing: false));
+        var leaf = Assert.Single(file.Metadata.Schema.Columns);
+        Assert.Equal(new[] { "versions", "list", "item", "version" }, leaf.Path);
+        var options = new ParquetScanOptions([leaf], rowGroups: null, rowRange: new ParquetRowRange(0, 5), targetBatchRowCount: 2);
+        var seen = 0;
+        var markers = new List<byte[]>();
+        await foreach (var batch in file.ScanAsync(options))
+        {
+            using (batch)
+            {
+                var repeated = Assert.IsType<ParquetRepeatedBinaryColumnBatch>(Assert.Single(batch.Columns));
+                Assert.Equal(seen, batch.RowOffset);
+                for (var row = 0; row < batch.RowCount; row++)
+                {
+                    var entries = repeated.RowOffsets.Span[row..(row + 2)];
+                    var levels = repeated.DefinitionLevels.Span[entries[0]..entries[1]].ToArray();
+                    markers.Add(levels);
+                    Assert.Equal(levels[0] != 0, repeated.Validity.IsValid(row));
+                    for (var entry = entries[0]; entry < entries[1]; entry++)
+                    {
+                        var start = repeated.ValueOffsets.Span[entry];
+                        var end = repeated.ValueOffsets.Span[entry + 1];
+                        Assert.True(repeated.Payload.Span[start..end].SequenceEqual(seen == 0 && entry == 0 ? "v1"u8 : []));
+                    }
+                    seen++;
+                }
+                Assert.Equal(0, repeated.RowOffsets.Span[0]);
+                Assert.Equal(0, repeated.ValueOffsets.Span[0]);
+                Assert.Equal(repeated.DefinitionLevels.Length, repeated.RowOffsets.Span[^1]);
+                Assert.Equal(repeated.Payload.Length, repeated.ValueOffsets.Span[^1]);
+            }
+        }
+        Assert.Equal(5, seen);
+        Assert.Collection(markers, levels => Assert.Equal<byte>([4, 3], levels),
+            levels => Assert.Equal<byte>([0], levels), levels => Assert.Equal<byte>([1], levels),
+            levels => Assert.Equal<byte>([2], levels), levels => Assert.Equal<byte>([4], levels));
+    }
+
+    [Fact]
+    public async Task RepeatedBinaryRejectsImpossibleContinuationAndReleasesPool()
+    {
+        using var pool = new PoolTracker();
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2: false, malformed: true, zstandard: false, trailing: false));
+        var exception = await Assert.ThrowsAsync<ParquetFormatException>(async () =>
+        {
+            await foreach (var batch in file.ScanAsync(new ParquetScanOptions(file.Metadata.Schema.Columns)))
+                batch.Dispose();
+        });
+        Assert.Equal(0, exception.RowGroupOrdinal);
+        Assert.Equal(0, exception.PageOrdinal);
+    }
+
+    [Fact]
+    public async Task RepeatedBinaryHonorsCancellation()
+    {
+        using var pool = new PoolTracker();
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2: false, malformed: false, zstandard: false, trailing: false));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var batch in file.ScanAsync(new ParquetScanOptions(file.Metadata.Schema.Columns), new CancellationToken(true)))
+                batch.Dispose();
+        });
+    }
+
+    [Fact]
+    public async Task RepeatedV1RejectsAdditionalDataPagesBeforeYieldingRows()
+    {
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2: false, malformed: false, zstandard: false, trailing: true));
+        await using var batches = file.ScanAsync(new ParquetScanOptions(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
+        var exception = await Assert.ThrowsAsync<ParquetUnsupportedFeatureException>(() => batches.MoveNextAsync().AsTask());
+        Assert.Equal(0, exception.PageOrdinal);
+        Assert.Contains("one data page", exception.Message);
+    }
+
+    [Fact]
+    public async Task RepeatedV2AdvancesLogicalRowsAcrossDataPages()
+    {
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: true));
+        var offsets = new List<long>();
+        await foreach (var batch in file.ScanAsync(new ParquetScanOptions(file.Metadata.Schema.Columns)))
+        {
+            using (batch)
+            {
+                Assert.Equal(5, batch.RowCount);
+                offsets.Add(batch.RowOffset);
+            }
+        }
+        Assert.Equal(new long[] { 0, 5 }, offsets);
+    }
+
+#if NET11_0_OR_GREATER
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ZstandardDecodesExactPagesAndRejectsTrailingFrameData(bool v2)
+    {
+        using var pool = new PoolTracker();
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2, malformed: false, zstandard: true, trailing: false));
+        await foreach (var batch in file.ScanAsync(new ParquetScanOptions(file.Metadata.Schema.Columns)))
+        {
+            using (batch)
+            {
+                var repeated = Assert.IsType<ParquetRepeatedBinaryColumnBatch>(Assert.Single(batch.Columns));
+                Assert.Equal(5, repeated.RowCount);
+                Assert.True(repeated.Payload.Span.SequenceEqual("v1"u8));
+            }
+        }
+        await using var malformed = await ParquetFile.OpenAsync(RepeatedFixture(v2, malformed: false, zstandard: true, trailing: true));
+        var error = await Assert.ThrowsAsync<ParquetFormatException>(async () =>
+        {
+            await foreach (var batch in malformed.ScanAsync(new ParquetScanOptions(malformed.Metadata.Schema.Columns)))
+                batch.Dispose();
+        });
+        Assert.Equal(0, error.PageOrdinal);
+        Assert.Contains("Zstandard", error.Message);
+    }
+#else
+    [Fact]
+    public async Task ZstandardRequiresNet11BeforeReadingPageData()
+    {
+        await using var file = await ParquetFile.OpenAsync(RepeatedFixture(v2: false, malformed: false, zstandard: true, trailing: false));
+        var error = Assert.Throws<ParquetUnsupportedFeatureException>(() =>
+            file.ScanAsync(new ParquetScanOptions(file.Metadata.Schema.Columns)).GetAsyncEnumerator());
+        Assert.Equal(0, error.RowGroupOrdinal);
+        Assert.Null(error.PageOrdinal);
+    }
+#endif
+
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing)
+    {
+        byte[] repetitions = [2, 0, 2, 1, 8, 0];
+        byte[] definitions = [2, malformed ? (byte)0 : (byte)4, 2, 3, 2, 0, 2, 1, 2, 2, 2, 4];
+        byte[] values = [2, 0, 0, 0, (byte)'v', (byte)'1', 0, 0, 0, 0];
+        byte[] levels = v2 ? [.. repetitions, .. definitions] :
+            [(byte)repetitions.Length, 0, 0, 0, .. repetitions, (byte)definitions.Length, 0, 0, 0, .. definitions];
+        byte[] raw = [.. levels, .. values];
+        byte[] stored = raw;
+#if NET11_0_OR_GREATER
+        if (zstandard)
+        {
+            var input = v2 ? values : raw;
+            var output = new byte[input.Length + 256];
+            Assert.True(ZstandardEncoder.TryCompress(input, output, out var written));
+            var compressed = trailing ? new byte[written + 1] : new byte[written];
+            output.AsSpan(0, written).CopyTo(compressed);
+            stored = v2 ? [.. levels, .. compressed] : compressed;
+        }
+#endif
+        var page = new CompactTestWriter();
+        short field = 0;
+        page.Int32Field(ref field, 1, v2 ? 3 : 0);
+        page.Int32Field(ref field, 2, raw.Length);
+        page.Int32Field(ref field, 3, stored.Length);
+        page.StructField(ref field, v2 ? (short)8 : (short)5, () =>
+        {
+            short data = 0;
+            page.Int32Field(ref data, 1, 6);
+            if (v2)
+            {
+                page.Int32Field(ref data, 2, 4);
+                page.Int32Field(ref data, 3, 5);
+                page.Int32Field(ref data, 4, (int)ParquetEncoding.Plain);
+                page.Int32Field(ref data, 5, definitions.Length);
+                page.Int32Field(ref data, 6, repetitions.Length);
+                page.BooleanField(ref data, 7, zstandard);
+            }
+            else
+            {
+                page.Int32Field(ref data, 2, (int)ParquetEncoding.Plain);
+                page.Int32Field(ref data, 3, (int)ParquetEncoding.RunLength);
+                page.Int32Field(ref data, 4, (int)ParquetEncoding.RunLength);
+            }
+            page.Stop();
+        });
+        page.Stop();
+        var header = page.ToArray();
+        var copies = trailing && !zstandard ? 2 : 1;
+
+        var footer = new CompactTestWriter();
+        field = 0;
+        footer.Int32Field(ref field, 1, 2);
+        footer.ListField(ref field, 2, CompactTestType.Struct, 5, () =>
+        {
+            Element("schema", null, 1);
+            Element("versions", ParquetRepetition.Optional, 1);
+            Element("list", ParquetRepetition.Repeated, 1);
+            Element("item", ParquetRepetition.Optional, 1);
+            Element("version", ParquetRepetition.Optional, null);
+        });
+        footer.Int64Field(ref field, 3, 5 * copies);
+        footer.ListField(ref field, 4, CompactTestType.Struct, 1, () =>
+        {
+            short group = 0;
+            footer.ListField(ref group, 1, CompactTestType.Struct, 1, () =>
+            {
+                short chunk = 0;
+                footer.Int64Field(ref chunk, 2, 0);
+                footer.StructField(ref chunk, 3, () =>
+                {
+                    short metadata = 0;
+                    footer.Int32Field(ref metadata, 1, (int)ParquetPhysicalType.ByteArray);
+                    footer.Int32ListField(ref metadata, 2, [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLength]);
+                    footer.StringListField(ref metadata, 3, ["versions", "list", "item", "version"]);
+                    footer.Int32Field(ref metadata, 4, zstandard ? (int)ParquetCompressionCodec.Zstandard : 0);
+                    footer.Int64Field(ref metadata, 5, 6 * copies);
+                    footer.Int64Field(ref metadata, 6, (header.Length + raw.Length) * copies);
+                    footer.Int64Field(ref metadata, 7, (header.Length + stored.Length) * copies);
+                    footer.Int64Field(ref metadata, 9, 4);
+                    footer.Stop();
+                });
+                footer.Stop();
+            });
+            footer.Int64Field(ref group, 2, (header.Length + raw.Length) * copies);
+            footer.Int64Field(ref group, 3, 5 * copies);
+            footer.Stop();
+        });
+        footer.Stop();
+        var metadataBytes = footer.ToArray();
+        var tail = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(tail, metadataBytes.Length);
+        byte[] following = copies == 2 ? [.. header, .. stored] : [];
+        return [.. "PAR1"u8, .. header, .. stored, .. following, .. metadataBytes, .. tail, .. "PAR1"u8];
+
+        void Element(string name, ParquetRepetition? repetition, int? children)
+        {
+            short node = 0;
+            if (children is null)
+                footer.Int32Field(ref node, 1, (int)ParquetPhysicalType.ByteArray);
+            if (repetition is { } mode)
+                footer.Int32Field(ref node, 3, (int)mode);
+            footer.StringField(ref node, 4, name);
+            if (children is { } count)
+                footer.Int32Field(ref node, 5, count);
+            footer.Stop();
+        }
+    }
+}

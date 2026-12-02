@@ -7,9 +7,11 @@ The Core 0.1 surface includes bounded random-access input, immutable footer
 metadata, projected asynchronous scans, row-group/range selection, and
 disposable aligned column batches. It reads flat required or optional columns
 of every Parquet physical type except `INT96`, using Data Page V1/V2, PLAIN or
-dictionary encoding, and UNCOMPRESSED or SNAPPY payloads. Nested/repeated
-schemas and other codecs remain outside the reader profile. The full support
-contract is in the [specification](SPEC.md).
+dictionary encoding, and UNCOMPRESSED or SNAPPY payloads. .NET 11 also reads
+Zstandard pages using the standard runtime decoder. Both targets can project
+`BYTE_ARRAY` leaves under one repeated group into row-aligned buffers, as
+used by ScholarWeave's version metadata. The [specification](SPEC.md) defines
+the supported page boundaries and level semantics.
 
 The primary scan API uses descriptors resolved once from immutable metadata:
 

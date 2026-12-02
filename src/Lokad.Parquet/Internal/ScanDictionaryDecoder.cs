@@ -33,6 +33,14 @@ internal sealed class ScanDictionaryDecoder : IDisposable
 
     internal bool HasDictionary => _values.HasValues || _binaryOffsets is not null || _fixedPayload is not null;
 
+    internal ReadOnlySpan<byte> GetBinaryEntry(int index, ParquetErrorLocation location)
+    {
+        if (_binaryOffsets is null || _binaryPayload is null || (uint)index >= (uint)_count)
+            throw new ParquetFormatException("A repeated binary dictionary index is outside the dictionary.", location);
+        var offsets = _binaryOffsets.Memory.Span;
+        return _binaryPayload.Memory.Span[offsets[index]..offsets[index + 1]];
+    }
+
     public void DecodePage(
         ReadOnlySpan<byte> payload,
         int valueCount,

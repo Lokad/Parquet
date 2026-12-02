@@ -314,6 +314,10 @@ public sealed class SafetyPolicyTests
                 "variable-width dictionary expansion for one physical layout",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandFixedDictionary"] =
                 "fixed-width dictionary expansion for one physical layout",
+            ["Lokad.Parquet.Internal.ScanDictionaryDecoder.GetBinaryEntry"] =
+                "validated repeated-page lookup without transferring dictionary ownership",
+            ["Lokad.Parquet.Internal.RepeatedBinaryPage.Decode"] =
+                "bounded repeated level and binary page decoding behind the scan cursor",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandValues"] =
                 "primitive dictionary expansion shared by the five fixed-width layouts",
             ["Lokad.Parquet.Internal.RleBitPackedHybridDecoder.Decode"] =

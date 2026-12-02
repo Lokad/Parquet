@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Read Zstandard pages on .NET 11 using the standard runtime decoder.
+- Project nested BYTE_ARRAY leaves with one repeated group into row-aligned
+  batches with definition levels and byte offsets.
+
 ## 0.2.0 - 2026-11-19
 
 - Add streaming writes for flat, required BOOLEAN, FLOAT, INT64, UTF-8 STRING,
