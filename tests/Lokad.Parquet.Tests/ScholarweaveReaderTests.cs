@@ -7,6 +7,23 @@ namespace Lokad.Parquet.Tests;
 
 public sealed class ScholarweaveReaderTests
 {
+    [Fact]
+    public async Task LargerInlineStatisticsHeaderLimitIsOptInAndBounded()
+    {
+        const int maximum = 64 * 1024 * 1024;
+        var fixture = ParquetFixtureBuilder.CreateInt32(new() { Values = [42] });
+        Assert.Equal(1024 * 1024, ParquetReaderOptions.Default.MaximumPageHeaderBytes);
+        await using var file = await ParquetFile.OpenAsync(fixture,
+            new ParquetReaderOptions { MaximumPageHeaderBytes = maximum }, CancellationToken.None);
+        Assert.Equal(maximum, file.Options.MaximumPageHeaderBytes);
+        var exception = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(async () =>
+        {
+            await using var _ = await ParquetFile.OpenAsync(fixture,
+                new ParquetReaderOptions { MaximumPageHeaderBytes = maximum + 1 }, CancellationToken.None);
+        });
+        Assert.Equal(nameof(ParquetReaderOptions.MaximumPageHeaderBytes), exception.ParamName);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

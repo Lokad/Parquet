@@ -673,7 +673,7 @@ is rejected.
 | Row groups | 65,536 | 1,048,576 |
 | Key/value metadata entries | 16,384 | 1,048,576 |
 | Aggregate decoded metadata string bytes | 16 MiB | 256 MiB |
-| One page header | 1 MiB | 16 MiB |
+| One page header | 1 MiB | 64 MiB |
 | One compressed page payload | 64 MiB | 1 GiB |
 | One uncompressed page payload | 256 MiB | 1 GiB |
 | Pages in one column chunk | 1,048,576 | 16,777,216 |

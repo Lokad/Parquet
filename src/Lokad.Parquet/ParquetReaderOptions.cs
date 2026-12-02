@@ -31,6 +31,7 @@ public sealed class ParquetReaderOptions
     public int MaximumMetadataStringBytes { get; init; } = 16 * 1024 * 1024;
 
     /// <summary>Gets the maximum serialized page-header size in bytes.</summary>
+    /// <remarks>Callers can opt in to at most 64 MiB for headers containing large inline binary statistics.</remarks>
     public int MaximumPageHeaderBytes { get; init; } = 1024 * 1024;
 
     /// <summary>Gets the maximum compressed page payload in bytes.</summary>

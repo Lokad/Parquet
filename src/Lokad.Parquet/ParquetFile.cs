@@ -679,7 +679,7 @@ public sealed class ParquetFile : IAsyncDisposable
             ValidateRange(options.MaximumRowGroups, 1, 1_048_576, nameof(options.MaximumRowGroups));
             ValidateRange(options.MaximumKeyValueMetadataEntries, 0, 1_048_576, nameof(options.MaximumKeyValueMetadataEntries));
             ValidateRange(options.MaximumMetadataStringBytes, 0, 256 * 1024 * 1024, nameof(options.MaximumMetadataStringBytes));
-            ValidateRange(options.MaximumPageHeaderBytes, 1, 16 * 1024 * 1024, nameof(options.MaximumPageHeaderBytes));
+            ValidateRange(options.MaximumPageHeaderBytes, 1, 64 * 1024 * 1024, nameof(options.MaximumPageHeaderBytes));
             ValidateRange(options.MaximumCompressedPageBytes, 1, 1024 * 1024 * 1024, nameof(options.MaximumCompressedPageBytes));
             ValidateRange(options.MaximumUncompressedPageBytes, 1, 1024 * 1024 * 1024, nameof(options.MaximumUncompressedPageBytes));
             ValidateRange(options.MaximumPagesPerColumnChunk, 1, 16_777_216, nameof(options.MaximumPagesPerColumnChunk));
