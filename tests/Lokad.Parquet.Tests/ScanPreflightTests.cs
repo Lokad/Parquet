@@ -308,19 +308,31 @@ public sealed class ScanPreflightTests
             64)).GetAsyncEnumerator();
         Assert.False(await emptyRange.MoveNextAsync());
     }
-    [Fact]
-    public async Task CancelledPreflightBalancesPools()
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task CancelledPreflightRejectsEnumeratorCreation(int width, bool cancelEnumeration)
     {
         using var tracker = new PoolTracker();
-        var bytes = ParquetFixtureBuilder.CreateInt32(new() { Values = Enumerable.Range(0, 64).ToArray() });
-        await using var file = await ParquetFile.OpenAsync(new MemoryStream(bytes, writable: false));
+        var bytes = ParquetFixtureBuilder.CreateRequiredInt32Columns(
+        [
+            new RequiredInt32FixtureColumn { Name = "left", Pages = [[1]] },
+            new RequiredInt32FixtureColumn { Name = "right", Pages = [[2]] },
+        ]);
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-        {
-            await foreach (var batch in file.ScanAsync(new([file.Metadata.Schema.Columns[0]]), cancellation.Token))
-                batch.Dispose();
-        });
+        var options = new ParquetScanOptions(file.Metadata.Schema.Columns.Take(width).ToArray());
+        var scan = file.ScanAsync(options, cancelEnumeration ? CancellationToken.None : cancellation.Token);
+        var exception = Assert.ThrowsAny<OperationCanceledException>(() =>
+            scan.GetAsyncEnumerator(cancelEnumeration ? cancellation.Token : CancellationToken.None));
+        Assert.Equal(cancellation.Token, exception.CancellationToken);
+
+        await using var retry = file.ScanAsync(options).GetAsyncEnumerator();
+        Assert.True(await retry.MoveNextAsync());
+        retry.Current.Dispose();
     }
 
     [Fact]

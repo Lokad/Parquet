@@ -56,7 +56,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
             CancellationToken scanCancellation,
             CancellationToken enumerationCancellation)
         {
-            static int[] ResolveProjection(ParquetFile file, ParquetScanOptions options)
+            static int[] ResolveProjection(ParquetFile file, ParquetScanOptions options, ScanCancellation cancellation)
             {
                 var ordinals = new int[options.Columns.Count];
                 if (ordinals.Length < 2)
@@ -65,6 +65,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 HashSet<int>? seen = ordinals.Length > 16 ? new HashSet<int>(ordinals.Length) : null;
                 for (var index = 0; index < ordinals.Length; index++)
                 {
+                    cancellation.ThrowIfRequested();
                     var selected = options.Columns[index];
                     var ordinal = selected.Ordinal;
                     ordinals[index] = ordinal;
@@ -87,13 +88,15 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
             }
 
             _file = file;
-            var ordinals = ResolveProjection(file, options);
+            var cancellation = new ScanCancellation(scanCancellation, enumerationCancellation);
+            cancellation.ThrowIfRequested();
+            var ordinals = ResolveProjection(file, options, cancellation);
             ParquetScanEnumerable.ValidateTargetBatchRowCount(file, options);
             _enumerators = new ParquetScanEnumerable.ColumnCursor[ordinals.Length];
             _sourceBatches = new DecodedColumnBatch?[ordinals.Length];
             _sourceOffsets = new int[ordinals.Length];
-            var selectedRowGroups = ParquetScanEnumerable.BuildRowGroups(file, options);
-            ParquetScanEnumerable.PreflightSelectedChunks(file, selectedRowGroups, ordinals);
+            var selectedRowGroups = ParquetScanEnumerable.BuildRowGroups(file, options, cancellation);
+            ParquetScanEnumerable.PreflightSelectedChunks(file, selectedRowGroups, ordinals, cancellation);
             _memoryBudget = file.ScanMemoryBudget;
             _pagePayloadCache = file.PagePayloadCache;
             try
@@ -109,6 +112,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 var services = new ParquetScanEnumerable.ScanCursorServices(file, targetRows, targetBinaryBatchBytes);
                 for (var index = 0; index < ordinals.Length; index++)
                 {
+                    cancellation.ThrowIfRequested();
                     var column = file.Metadata.Schema.Columns[ordinals[index]];
                     _ownerCapacity += column.SchemaElement.MaximumRepetitionLevel == 0 ? 3 : 5;
                     _enumerators[index] = new ParquetScanEnumerable.ColumnCursor(
@@ -158,6 +162,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 var bytesPerRow = 0;
                 foreach (var column in options.Columns)
                 {
+                    cancellation.ThrowIfRequested();
                     var width = column.SchemaElement.PhysicalType switch
                     {
                         ParquetPhysicalType.Boolean => sizeof(bool),

@@ -5,8 +5,14 @@ namespace Lokad.Parquet.Internal;
 // ownership of both linked sources to the caller for construction rollback and
 // teardown. The tuple carries no heap allocation; linked sources are created
 // once per scan, never per page or batch.
-internal static class ScanCancellation
+internal readonly record struct ScanCancellation(CancellationToken ScanToken, CancellationToken EnumerationToken)
 {
+    internal void ThrowIfRequested()
+    {
+        ScanToken.ThrowIfCancellationRequested();
+        EnumerationToken.ThrowIfCancellationRequested();
+    }
+
     internal static (CancellationToken Token, CancellationTokenSource? Linked, CancellationTokenSource? UserLinked) Compose(
         CancellationToken scanCancellation,
         CancellationToken enumerationCancellation,

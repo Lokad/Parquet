@@ -23,16 +23,18 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
 
     public IAsyncEnumerator<ParquetBatch> GetAsyncEnumerator(CancellationToken cancellationToken)
     {
+        var cancellation = new ScanCancellation(_cancellationToken, cancellationToken);
         ScanPlan BuildPlan()
         {
+            cancellation.ThrowIfRequested();
             if (_options.Columns.Count == 0)
                 throw new ArgumentException("At least one column must be projected.", "options");
             if (_options.Columns.Count != 1)
                 throw new ParquetUnsupportedFeatureException("This scan path currently supports one projected column.");
             var column = ValidateProjectedColumn(_file, _options.Columns[0]);
             ValidateTargetBatchRowCount(_file, _options);
-            var rowGroups = BuildRowGroups(_file, _options);
-            PreflightSelectedChunks(_file, rowGroups, [column.Ordinal]);
+            var rowGroups = BuildRowGroups(_file, _options, cancellation);
+            PreflightSelectedChunks(_file, rowGroups, [column.Ordinal], cancellation);
             return new ScanPlan(column, rowGroups);
         }
 
@@ -66,7 +68,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             throw new ArgumentOutOfRangeException("options", "The target batch size is outside the reader limits.");
     }
 
-    internal static ScanRowGroup[] BuildRowGroups(ParquetFile file, ParquetScanOptions options)
+    internal static ScanRowGroup[] BuildRowGroups(ParquetFile file, ParquetScanOptions options, ScanCancellation cancellation)
     {
         // Every supplied descriptor and the row range is validated before empty
         // selections take the fast exit below, so an invalid request cannot hide
@@ -77,6 +79,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             selection = [];
             foreach (var rowGroup in options.RowGroups)
             {
+                cancellation.ThrowIfRequested();
                 var ordinal = rowGroup.Ordinal;
                 if ((uint)ordinal >= (uint)file.Metadata.RowGroups.Count)
                     throw new ArgumentOutOfRangeException(nameof(options), "A row-group ordinal is outside the file.");
@@ -98,6 +101,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         var matchCount = 0;
         foreach (var rowGroup in file.Metadata.RowGroups)
         {
+            cancellation.ThrowIfRequested();
             if (selection is not null && !selection.Contains(rowGroup.Ordinal))
                 continue;
             var start = Math.Max(range.Start, rowGroup.RowOffset);
@@ -111,6 +115,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         var planCount = 0;
         foreach (var rowGroup in file.Metadata.RowGroups)
         {
+            cancellation.ThrowIfRequested();
             if (selection is not null && !selection.Contains(rowGroup.Ordinal))
                 continue;
             var start = Math.Max(range.Start, rowGroup.RowOffset);
@@ -137,14 +142,16 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
     }
 
     // Reject unsupported selected chunks before registering the scan or reading payloads.
-    internal static void PreflightSelectedChunks(ParquetFile file, ScanRowGroup[] rowGroups, ReadOnlySpan<int> ordinalsInProjectionOrder)
+    internal static void PreflightSelectedChunks(ParquetFile file, ScanRowGroup[] rowGroups, ReadOnlySpan<int> ordinalsInProjectionOrder, ScanCancellation cancellation)
     {
+        cancellation.ThrowIfRequested();
         foreach (var plan in rowGroups)
         {
             if (plan.Count == 0)
                 continue;
             foreach (var ordinal in ordinalsInProjectionOrder)
             {
+                cancellation.ThrowIfRequested();
                 var chunk = plan.RowGroup.Columns[ordinal];
                 if (chunk.ExternalFilePath is not null)
                     throw new ParquetUnsupportedFeatureException(
