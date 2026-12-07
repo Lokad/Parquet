@@ -14,6 +14,37 @@ public sealed class RequiredRangeScanTests
 
     public RequiredRangeScanTests(ITestOutputHelper output) => _output = output;
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2048)]
+    [InlineData(4096)]
+    public async Task OptionalRangeSkipsUnselectedPagePayloads(int start)
+    {
+        using var tracker = new PoolTracker();
+        const int rowsPerPage = 2048;
+        var fixture = ParquetFixtureBuilder.CreateNullableInt32Columns([
+            new NullableInt32FixtureColumn
+            {
+                Name = "value",
+                Pages = Enumerable.Range(0, 3).Select(page => Enumerable.Range(page * rowsPerPage, rowsPerPage).ToArray()).ToArray(),
+                ValidityPages = Enumerable.Range(0, 3).Select(_ => Enumerable.Range(0, rowsPerPage).Select(row => row % 10 != 1).ToArray()).ToArray(),
+            },
+        ]);
+        await using var source = new CountingSource(fixture);
+        await using var file = await ParquetFile.OpenAsync(source);
+        var openingBytes = source.BytesRead;
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, new ParquetRowRange(start, 1), 1);
+        await using var enumerator = file.ScanAsync(scan).GetAsyncEnumerator();
+        Assert.True(await enumerator.MoveNextAsync());
+        using (var batch = enumerator.Current)
+        {
+            Assert.Equal(start, batch.RowOffset);
+            Assert.Equal(start, Assert.IsType<ParquetPrimitiveColumnBatch<int>>(Assert.Single(batch.Columns)).Values.Span[0]);
+        }
+        Assert.False(await enumerator.MoveNextAsync());
+        Assert.InRange(source.BytesRead - openingBytes, 1, 2 * rowsPerPage * sizeof(int) - 1);
+    }
+
     [Fact]
     public async Task RangePeakBytesBoundedBySelection()
     {

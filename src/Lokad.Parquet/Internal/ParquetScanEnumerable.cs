@@ -640,7 +640,6 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 var overlapEnd = Math.Min(pageEndInGroup, selectedEnd);
                 if ((header.PageType is ValidatedPageType.DataV1 or ValidatedPageType.DataV2) &&
                     _repeatedDefinition == 0 &&
-                    _column.SchemaElement.Repetition == ParquetRepetition.Required &&
                     overlapEnd <= overlapStart)
                 {
                     _seenDataPage = true;
