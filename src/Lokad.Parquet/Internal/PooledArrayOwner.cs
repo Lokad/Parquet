@@ -162,9 +162,9 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
         return (PooledArrayOwner<TRequested>)(object)Rent(length);
     }
 
-    public PooledArrayOwner<T> Rent(int length) => Rent(length, allowOversized: false);
+    public PooledArrayOwner<T> Rent(int length) => Rent(length, length);
 
-    public PooledArrayOwner<T> Rent(int length, bool allowOversized)
+    public PooledArrayOwner<T> Rent(int length, int reusableLength)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         var minimumLength = Math.Max(length, 1);
@@ -174,10 +174,10 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var cached = _array;
-            // A page payload or column buffer can remain live across batches.
-            // Only temporary header probes may reuse a larger bucket.
+            // Long-lived rentals can cap reuse so a larger previous read
+            // does not increase the reservation of this page or batch.
             if (cached is not null && cached.Length >= minimumLength &&
-                (allowOversized || cached.Length <= PooledArrayOwner<T>.GetRentalLength(minimumLength)))
+                cached.Length <= PooledArrayOwner<T>.GetRentalLength(Math.Max(minimumLength, reusableLength)))
             {
                 _array = null;
                 var retainedBytes = _retainedBytes;

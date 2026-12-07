@@ -94,6 +94,9 @@ internal static class ScanPageReader
         return false;
     }
 
+    internal static int InitialHeaderReadLength(long remaining, int maximumHeaderBytes) =>
+        (int)Math.Min(256, Math.Min(remaining, maximumHeaderBytes));
+
     internal static ValueTask<ParsedPageHeader> ReadPageHeaderAsync(
         IParquetRandomAccessSource source,
         ParquetReaderOptions options,
@@ -120,7 +123,7 @@ internal static class ScanPageReader
             pageOrdinal,
             remaining,
             maximum,
-            Math.Min(256, maximum));
+            InitialHeaderReadLength(remaining, options.MaximumPageHeaderBytes));
 
         static ValueTask<ParsedPageHeader> ReadAtLength(
             IParquetRandomAccessSource source,
@@ -135,7 +138,7 @@ internal static class ScanPageReader
             int maximum,
             int length)
         {
-            var owner = headerCache.Rent(length, allowOversized: true);
+            var owner = headerCache.Rent(length, int.MaxValue);
             ValueTask reading;
             try
             {

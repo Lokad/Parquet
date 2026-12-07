@@ -2332,7 +2332,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     // CRC is owed and none is performed; chunk accounting still uses
                     // the header sizes validated above.
                     var sliceLength = checked(sliceRowCount * sliceByteWidth);
-                    compressedPayload = _pagePayloadCache.Rent(sliceLength);
+                    compressedPayload = RentPayloadBuffer(sliceLength);
                     await ScanPageReader.ReadExactlyAsync(
                         _file.Source,
                         _cancellationToken,
@@ -2350,7 +2350,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 }
                 else
                 {
-                    compressedPayload = _pagePayloadCache.Rent(header.CompressedSize);
+                    compressedPayload = RentPayloadBuffer(header.CompressedSize);
                     await ScanPageReader.ReadExactlyAsync(
                         _file.Source,
                         _cancellationToken,
@@ -2466,6 +2466,15 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             if (decodeFailure is not null)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(decodeFailure).Throw();
             throw new System.Diagnostics.UnreachableException();
+
+            PooledArrayOwner<byte> RentPayloadBuffer(int length)
+            {
+                // Use the ordinary header probe as payload storage when it
+                // already fits. A bigger buffer inherited from another page
+                // or an expanded header probe can go back to the pool.
+                var headerProbeLength = ScanPageReader.InitialHeaderReadLength(_chunkEnd - _pageOffset, _file.Options.MaximumPageHeaderBytes);
+                return _pagePayloadCache.Rent(length, headerProbeLength);
+            }
 
             SnappyBlockDecoder.Window? TryKeepSnappyPage(
                 ValidatedPageHeader page,
