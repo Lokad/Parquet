@@ -256,7 +256,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private PageValidityState _pageValidity;
         private PooledArrayOwner<int>? _pageBinaryOffsets;
         private PooledArrayOwner<byte>? _pageBinaryPayload;
-        private PooledArrayOwner<int>? _pageBinaryDictionaryIndices;
+        private PooledArrayOwner<int>? _pageDictionaryIndices;
         private RepeatedBinaryPage? _pageRepeatedBinary;
         private PooledArrayOwner<byte>? _pageFixedPayload;
         private int _pageFixedWidth;
@@ -357,7 +357,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 while (true)
                 {
                     if ((_pagePayloadLease.HasPayload || _pageValues.HasValues ||
-                        _pageBinaryOffsets is not null || _pageBinaryDictionaryIndices is not null ||
+                        _pageBinaryOffsets is not null || _pageDictionaryIndices is not null ||
                         _pageFixedPayload is not null || _pageRepeatedBinary is not null) &&
                         TryCreateBatchFromPage(out var batch))
                     {
@@ -738,7 +738,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         }
                         else if (plan.DictionaryEncoded)
                         {
-                            _dictionaryDecoder.DecodeDataPage(header, decodedMemory.Span, valueCount, plan.PhysicalType, _file.Options, _memoryBudget, ref _pageValues, ref _pageValidity, ref _pageBinaryDictionaryIndices, ref _pageFixedPayload, ref _pageFixedWidth, CurrentPageLocation(), _cancellationToken);
+                            _dictionaryDecoder.DecodeDataPage(header, decodedMemory.Span, valueCount, plan.PhysicalType, _memoryBudget, ref _pageValues, ref _pageValidity, ref _pageDictionaryIndices, CurrentPageLocation(), _cancellationToken);
                         }
                         else if (plan.PhysicalType == ParquetPhysicalType.ByteArray)
                         {
@@ -873,7 +873,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             ParquetPhysicalType.ByteArray => CreateBinaryBatch(
                                 candidate, sourceIndex, ref emittedCount),
                             ParquetPhysicalType.FixedLengthByteArray => CreateFixedLengthByteArrayBatch(
-                                candidate, sourceIndex, count),
+                                candidate, sourceIndex, ref emittedCount),
                             _ => throw new ParquetUnsupportedFeatureException(
                                 "The projected physical type is not available in the Core 0.1 scan path.", ParquetErrorLocation.AtRowGroupColumn(_plan.RowGroup.Ordinal, _column.Ordinal)),
                         };
@@ -1040,7 +1040,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 ReadOnlySpan<byte> dictionaryPayload = default;
                 var baseOffset = 0;
                 int payloadLength;
-                if (_pageBinaryDictionaryIndices is { } indices)
+                if (_pageDictionaryIndices is { } indices)
                 {
                     dictionaryIndices = indices.Memory.Span.Slice(sourceIndex, count);
                     _dictionaryDecoder.GetBinaryDictionary(out dictionaryOffsets, out dictionaryPayload);
@@ -1203,13 +1203,17 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 }
             }
 
-            DecodedColumnBatch CreateFixedLengthByteArrayBatch(long candidate, int sourceIndex, int count)
+            DecodedColumnBatch CreateFixedLengthByteArrayBatch(long candidate, int sourceIndex, ref int count)
             {
-                if (_pageFixedWidth <= 0)
+                var indices = _pageDictionaryIndices;
+                var width = indices is null ? _pageFixedWidth : _dictionaryDecoder.FixedWidth;
+                if (width <= 0)
                     throw new InvalidOperationException("A decoded FIXED_LEN_BYTE_ARRAY page has an invalid width.");
-                if (_pageFixedWidth > _file.Options.MaximumBinaryValueBytes)
+                if (width > _file.Options.MaximumBinaryValueBytes)
                     throw new ParquetLimitExceededException("A FIXED_LEN_BYTE_ARRAY value exceeds the configured byte limit.", ParquetErrorLocation.AtRowGroupColumnPage(_plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal - 1));
-                var requestedByteCount = checked((long)count * _pageFixedWidth);
+                if (indices is not null)
+                    count = (int)Math.Min(count, Math.Max(1L, _targetBinaryBatchBytes / width));
+                var requestedByteCount = checked((long)count * width);
                 if (requestedByteCount > _file.Options.MaximumBinaryBatchBytes || requestedByteCount > int.MaxValue)
                     throw new ParquetLimitExceededException("A FIXED_LEN_BYTE_ARRAY batch exceeds the configured binary batch limit.", ParquetErrorLocation.AtRowGroupColumnPage(_plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal - 1));
                 // A complete page transfers decoded storage into the batch without copying;
@@ -1227,7 +1231,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         transferredLifetime,
                         _column,
                         count,
-                        _pageFixedWidth,
+                        width,
                         _pageFixedPayload.Memory,
                         transferredValidity);
                     IDisposable[] transferredOwners = takenFixedValidity is null
@@ -1245,15 +1249,34 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     return transferredBatch;
                 }
 
-                var byteCount = checked(count * _pageFixedWidth);
+                var byteCount = (int)requestedByteCount;
                 PooledArrayOwner<byte>? payload = PooledArrayOwner<byte>.Rent(byteCount, _memoryBudget); // requestedByteCount already bounds this rent.
                 PooledArrayOwner<byte>? validityOwner = null;
                 try
                 {
-                    (_pageFixedPayload ??
-                        throw new InvalidOperationException("A decoded FIXED_LEN_BYTE_ARRAY page has no payload."))
-                        .Memory.Span.Slice(checked(sourceIndex * _pageFixedWidth), byteCount)
-                        .CopyTo(payload.Memory.Span);
+                    var destination = payload.Memory.Span;
+                    if (indices is null)
+                    {
+                        (_pageFixedPayload ??
+                            throw new InvalidOperationException("A decoded FIXED_LEN_BYTE_ARRAY page has no payload."))
+                            .Memory.Span.Slice(checked(sourceIndex * width), byteCount)
+                            .CopyTo(destination);
+                    }
+                    else
+                    {
+                        var dictionary = _dictionaryDecoder.FixedPayload;
+                        var rows = indices.Memory.Span.Slice(sourceIndex, count);
+                        for (var row = 0; row < rows.Length; row++)
+                        {
+                            if ((row & 1023) == 0)
+                                _cancellationToken.ThrowIfCancellationRequested();
+                            var slot = destination.Slice(row * width, width);
+                            if (rows[row] < 0)
+                                slot.Clear();
+                            else
+                                dictionary.Slice(rows[row] * width, width).CopyTo(slot);
+                        }
+                    }
                     validityOwner = CreateBatchValidity(sourceIndex, count, out var validityBits, out var allValid);
                     var lifetime = new BatchLifetime();
                     var validity = new ParquetValidity(lifetime, count, validityBits, allValid);
@@ -1261,7 +1284,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         lifetime,
                         _column,
                         count,
-                        _pageFixedWidth,
+                        width,
                         payload.Memory,
                         validity);
                     IDisposable[] owners = validityOwner is null ? [payload] : [payload, validityOwner];
@@ -2146,8 +2169,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             _pageBinaryOffsets = null;
             OwnerDisposal.Dispose(_pageBinaryPayload, ref failure);
             _pageBinaryPayload = null;
-            OwnerDisposal.Dispose(_pageBinaryDictionaryIndices, ref failure);
-            _pageBinaryDictionaryIndices = null;
+            OwnerDisposal.Dispose(_pageDictionaryIndices, ref failure);
+            _pageDictionaryIndices = null;
             OwnerDisposal.Dispose(_pageRepeatedBinary, ref failure);
             _pageRepeatedBinary = null;
             OwnerDisposal.Dispose(_pageFixedPayload, ref failure);

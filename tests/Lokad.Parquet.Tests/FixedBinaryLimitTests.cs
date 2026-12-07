@@ -2,6 +2,49 @@ namespace Lokad.Parquet.Tests;
 
 public sealed class FixedBinaryLimitTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FixedDictionaryMaterializesOnlyTheBatch(bool optional)
+    {
+        using var tracker = new PoolTracker();
+        const int rowCount = 256;
+        const int width = 48;
+        var dictionary = new[] { new byte[width], new byte[width] };
+        dictionary[1][^1] = 1;
+        var values = Enumerable.Range(0, rowCount).Select(row => dictionary[row % 2]).ToArray();
+        var validity = Enumerable.Range(0, rowCount).Select(row => !optional || row % 3 != 1).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateInt32(new()
+        {
+            PhysicalTypeCode = (int)ParquetPhysicalType.FixedLengthByteArray,
+            TypeLength = width,
+            Repetition = optional ? ParquetRepetition.Optional : ParquetRepetition.Required,
+            PhysicalValues = values,
+            Validity = optional ? validity : null,
+            DictionaryValues = dictionary,
+            DictionaryIndices = Enumerable.Range(0, rowCount).Where(row => validity[row]).Select(row => row % 2).ToArray(),
+        });
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 4096 }, CancellationToken.None);
+        var rows = 0;
+        await foreach (var batch in file.ScanAsync(new(file.Metadata.Schema.Columns)))
+        {
+            using (batch)
+            {
+                Assert.Equal(rows, batch.RowOffset);
+                var column = Assert.IsType<ParquetFixedLengthByteArrayColumnBatch>(Assert.Single(batch.Columns));
+                for (var row = 0; row < batch.RowCount; row++)
+                {
+                    Assert.Equal(validity[rows + row], column.Validity.IsValid(row));
+                    if (validity[rows + row])
+                        Assert.True(column.Payload.Span.Slice(row * width, width).SequenceEqual(values[rows + row]));
+                }
+                rows += batch.RowCount;
+            }
+        }
+        Assert.Equal(rowCount, rows);
+    }
+
     [Fact]
     public async Task FixedValueAtExactLimitSucceeds()
     {

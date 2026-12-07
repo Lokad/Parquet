@@ -310,8 +310,6 @@ public sealed class SafetyPolicyTests
                 "dictionary-encoded data page decoding behind the scan cursor",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.Reset"] =
                 "row-group dictionary store release on page progression",
-            ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandFixedDictionary"] =
-                "fixed-width dictionary expansion for one physical layout",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.GetBinaryEntry"] =
                 "binary dictionary lookup without transferring dictionary ownership",
             ["Lokad.Parquet.Internal.RepeatedBinaryPage.Decode"] =

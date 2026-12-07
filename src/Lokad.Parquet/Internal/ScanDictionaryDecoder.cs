@@ -33,6 +33,11 @@ internal sealed class ScanDictionaryDecoder : IDisposable
 
     internal bool HasDictionary => _values.HasValues || _binaryOffsets is not null || _fixedPayload is not null;
 
+    internal ReadOnlySpan<byte> FixedPayload => (_fixedPayload ??
+        throw new InvalidOperationException("The dictionary representation does not match its physical type.")).Memory.Span;
+
+    internal int FixedWidth => _fixedWidth;
+
     internal ReadOnlySpan<byte> GetBinaryEntry(int index, ParquetErrorLocation location)
     {
         if ((uint)index >= (uint)_count)
@@ -215,13 +220,10 @@ internal sealed class ScanDictionaryDecoder : IDisposable
         ReadOnlySpan<byte> payload,
         int rowCount,
         ParquetPhysicalType physicalType,
-        ParquetReaderOptions options,
         ParquetScanMemoryBudget budget,
         ref PooledValueLease pageValues,
         ref PageValidityState pageValidity,
-        ref PooledArrayOwner<int>? pageBinaryDictionaryIndices,
-        ref PooledArrayOwner<byte>? pageFixedPayload,
-        ref int pageFixedWidth,
+        ref PooledArrayOwner<int>? pageDictionaryIndices,
         ParquetErrorLocation location,
         CancellationToken cancellationToken)
     {
@@ -304,7 +306,8 @@ internal sealed class ScanDictionaryDecoder : IDisposable
             Exception? indicesFailure = null;
             try
             {
-                var indexCount = physicalType == ParquetPhysicalType.ByteArray ? rowCount : physicalCount;
+                var retainIndices = physicalType is ParquetPhysicalType.ByteArray or ParquetPhysicalType.FixedLengthByteArray;
+                var indexCount = retainIndices ? rowCount : physicalCount;
                 indices = PooledArrayOwner<int>.Rent(indexCount, budget);
                 var physicalIndices = indices.Memory.Span[^physicalCount..];
                 var encodedIndices = payload[physicalOffset..];
@@ -347,12 +350,10 @@ internal sealed class ScanDictionaryDecoder : IDisposable
                         ExpandValues<double>(physicalIndices, validityBits, optional, rowCount, ref pageValues, location, cancellationToken);
                         break;
                     case ParquetPhysicalType.ByteArray:
-                        AlignBinaryIndices(indices.Memory.Span, physicalIndices, validityBits);
-                        pageBinaryDictionaryIndices = indices;
-                        indices = null;
-                        break;
                     case ParquetPhysicalType.FixedLengthByteArray:
-                        ExpandFixedDictionary(physicalIndices, validityBits, optional, rowCount, options, budget, ref pageFixedPayload, ref pageFixedWidth, location, cancellationToken);
+                        AlignDictionaryIndices(indices.Memory.Span, physicalIndices, validityBits);
+                        pageDictionaryIndices = indices;
+                        indices = null;
                         break;
                     default:
                         throw new ParquetUnsupportedFeatureException("The dictionary physical type is unsupported.", location);
@@ -377,7 +378,7 @@ internal sealed class ScanDictionaryDecoder : IDisposable
         if (levelsFailure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(levelsFailure).Throw();
 
-        void AlignBinaryIndices(Span<int> rows, ReadOnlySpan<int> physicalIndices, ReadOnlySpan<byte> validityBits)
+        void AlignDictionaryIndices(Span<int> rows, ReadOnlySpan<int> physicalIndices, ReadOnlySpan<byte> validityBits)
         {
             // The input occupies the tail of the row buffer. Reading forward
             // leaves at least as many row slots as unread indices, so writes
@@ -399,87 +400,6 @@ internal sealed class ScanDictionaryDecoder : IDisposable
                 if (!validityBits.IsEmpty)
                     rows[row] = dictionaryIndex;
             }
-        }
-    }
-
-    private void ExpandFixedDictionary(
-        ReadOnlySpan<int> indices,
-        ReadOnlySpan<byte> validityBits,
-        bool optional,
-        int rowCount,
-        ParquetReaderOptions options,
-        ParquetScanMemoryBudget budget,
-        ref PooledArrayOwner<byte>? pageFixedPayload,
-        ref int pageFixedWidth,
-        ParquetErrorLocation location,
-        CancellationToken cancellationToken)
-    {
-        if (_fixedPayload is null || _fixedWidth <= 0)
-            throw new InvalidOperationException("The dictionary representation does not match its physical type.");
-
-        var tight = !optional || validityBits.IsEmpty;
-        var outputCount = optional ? rowCount : indices.Length;
-        var byteCount = checked((long)outputCount * _fixedWidth);
-        if (byteCount > int.MaxValue || byteCount > options.MaximumScanPooledBytes)
-            throw new ParquetLimitExceededException("An expanded FIXED_LEN_BYTE_ARRAY dictionary page exceeds the configured scan-memory limit.", location);
-
-
-        PooledArrayOwner<byte>? payload = PooledArrayOwner<byte>.Rent((int)byteCount, budget);
-        try
-        {
-            var dictionaryPayload = _fixedPayload.Memory.Span;
-            var outputPayload = payload.Memory.Span;
-            var fixedWidth = _fixedWidth;
-            var dictionaryCount = _count;
-            // The tight loops below overwrite every slot; only mixed pages
-            // need cleared null slots.
-            if (!tight)
-                outputPayload.Clear();
-            cancellationToken.ThrowIfCancellationRequested();
-            if (tight)
-            {
-                if (optional && indices.Length != rowCount)
-                    throw new ParquetFormatException("Dictionary indices do not match the definition levels.", location);
-                for (var position = 0; position < indices.Length; position++)
-                {
-                    if ((position & 1023) == 0)
-                        cancellationToken.ThrowIfCancellationRequested();
-                    var dictionaryIndex = indices[position];
-                    if ((uint)dictionaryIndex >= (uint)dictionaryCount)
-                        throw new ParquetFormatException("A dictionary index is outside the dictionary.", location);
-                    dictionaryPayload
-                        .Slice(dictionaryIndex * fixedWidth, fixedWidth)
-                        .CopyTo(outputPayload.Slice(position * fixedWidth, fixedWidth));
-                }
-            }
-            else
-            {
-                var physicalIndex = 0;
-                for (var row = 0; row < rowCount; row++)
-                {
-                    if ((row & 1023) == 0)
-                        cancellationToken.ThrowIfCancellationRequested();
-                    if ((validityBits[row >> 3] & (1 << (row & 7))) == 0)
-                        continue;
-                    var dictionaryIndex = indices[physicalIndex++];
-                    if ((uint)dictionaryIndex >= (uint)dictionaryCount)
-                        throw new ParquetFormatException("A dictionary index is outside the dictionary.", location);
-                    dictionaryPayload
-                        .Slice(dictionaryIndex * fixedWidth, fixedWidth)
-                        .CopyTo(outputPayload.Slice(row * fixedWidth, fixedWidth));
-                }
-                if (physicalIndex != indices.Length)
-                    throw new ParquetFormatException("Dictionary indices do not match the definition levels.", location);
-            }
-            pageFixedPayload = payload;
-            pageFixedWidth = _fixedWidth;
-            payload = null;
-        }
-        catch
-        {
-            // Best-effort rollback preserves the primary page error.
-            try { payload?.Dispose(); } catch (Exception) { }
-            throw;
         }
     }
 
