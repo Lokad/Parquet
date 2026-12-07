@@ -177,6 +177,7 @@ public sealed class DecoderKernelTests
 
     [Theory]
     [InlineData(new byte[] { 0 })]
+    [InlineData(new byte[] { 1, 2, 1 })]
     [InlineData(new byte[] { 0x80 })]
     [InlineData(new byte[] { 2 })]
     [InlineData(new byte[] { 0x80, 0x80, 0x80, 0x80, 0x10 })]
@@ -215,6 +216,8 @@ public sealed class DecoderKernelTests
     [Fact]
     public void HybridBitmapDecoderRejectsMalformedInputAndObservesCancellation()
     {
+        Assert.Throws<ParquetFormatException>(() =>
+            DecodeHybridBitmap([1, 2, 1], 1, new byte[1], CancellationToken.None, out _));
         Assert.Throws<ParquetFormatException>(() =>
             DecodeHybridBitmap([4, 2], 2, new byte[1], CancellationToken.None, out _));
         Assert.Throws<ParquetFormatException>(() =>

@@ -51,7 +51,7 @@ internal static class RleBitPackedHybridDecoder
         {
             cancellationToken.ThrowIfCancellationRequested();
             var header = ReadVarUInt32(source, ref sourceOffset);
-            if (header == 0)
+            if ((header >> 1) == 0)
                 throw new ParquetFormatException("An RLE/bit-packed stream contains an empty run.");
 
             if ((header & 1) == 0)
@@ -128,7 +128,7 @@ internal static class RleBitPackedHybridDecoder
         {
             cancellationToken.ThrowIfCancellationRequested();
             var header = ReadVarUInt32(source, ref sourceOffset);
-            if (header == 0)
+            if ((header >> 1) == 0)
                 throw new ParquetFormatException("An RLE/bit-packed stream contains an empty run.");
             if ((header & 1) == 0)
             {
