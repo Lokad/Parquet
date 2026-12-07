@@ -192,8 +192,8 @@ public sealed class CacheEvictionTests
             var budgetProperty = typeof(ParquetFile).GetProperty("ScanMemoryBudget", BindingFlags.NonPublic | BindingFlags.Instance) ??
                 throw new InvalidOperationException("The scan memory budget accessor was not found.");
             var budget = budgetProperty.GetValue(tiny) ?? throw new InvalidOperationException("The scan memory budget was not available.");
-            var transient = (long)(budgetType.GetProperty("PeakTransientBytes")?.GetValue(budget) ?? throw new InvalidOperationException("The transient peak was not available."));
-            Assert.True(transient > 0);
+            var peak = (long)(budgetType.GetProperty("PeakRetainedBytes")?.GetValue(budget) ?? throw new InvalidOperationException("The reservation peak was not available."));
+            Assert.InRange(peak, 1, 64);
         }
         await using (var minimal = await ParquetFile.OpenAsync(
             new MemoryStream(bytes, writable: false),

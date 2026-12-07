@@ -281,7 +281,7 @@ public sealed class ScanMemoryFeasibilityTests
     }
 
     [Fact]
-    public void ScanMemoryBudgetAccountsReservationsAndTransientPeaks()
+    public void ScanMemoryBudgetRejectsReservationsWithoutChangingTheBalance()
     {
         var assembly = typeof(ParquetFile).Assembly;
         var budgetType = assembly.GetType("Lokad.Parquet.Internal.ParquetScanMemoryBudget") ??
@@ -290,33 +290,15 @@ public sealed class ScanMemoryFeasibilityTests
             throw new InvalidOperationException("The budget reserve method was not found.");
         MethodInfo release = budgetType.GetMethod("Release", BindingFlags.Public | BindingFlags.Instance) ??
             throw new InvalidOperationException("The budget release method was not found.");
-        MethodInfo noteTransient = budgetType.GetMethod("NoteTransientAttempt", BindingFlags.Public | BindingFlags.Instance) ??
-            throw new InvalidOperationException("The transient attempt method was not found.");
-        MethodInfo precheck = budgetType.GetMethod("ThrowIfMinimumExceedsRemaining", BindingFlags.Public | BindingFlags.Instance) ??
-            throw new InvalidOperationException("The pre-rent budget check was not found.");
         object budget = Activator.CreateInstance(budgetType, 512L) ??
             throw new InvalidOperationException("The scan memory budget could not be created.");
-
-        // A minimum that fits the empty budget passes; anything larger fails early.
-        precheck.Invoke(budget, [512L]);
-        TargetInvocationException precheckFailure = Assert.Throws<TargetInvocationException>(() => precheck.Invoke(budget, [513L]));
-        Assert.IsType<ParquetLimitExceededException>(precheckFailure.InnerException);
-
-        noteTransient.Invoke(budget, [100L]);
-        Assert.Equal(100L, Assert.IsType<long>(budgetType.GetProperty("PeakTransientBytes")?.GetValue(budget)));
 
         reserve.Invoke(budget, [512L]);
         Assert.Equal(512L, Assert.IsType<long>(budgetType.GetProperty("PeakRetainedBytes")?.GetValue(budget)));
 
-        // The transient peak reports simultaneous live bytes: retained plus attempt.
-        noteTransient.Invoke(budget, [100L]);
-        Assert.Equal(612L, Assert.IsType<long>(budgetType.GetProperty("PeakTransientBytes")?.GetValue(budget)));
-
-        // A reservation beyond the remainder fails without changing the balance.
         TargetInvocationException reserveFailure = Assert.Throws<TargetInvocationException>(() => reserve.Invoke(budget, [1L]));
-        Assert.IsType<ParquetLimitExceededException>(reserveFailure.InnerException);
-        TargetInvocationException minimumFailure = Assert.Throws<TargetInvocationException>(() => precheck.Invoke(budget, [1L]));
-        Assert.IsType<ParquetLimitExceededException>(minimumFailure.InnerException);
+        var failure = Assert.IsType<ParquetLimitExceededException>(reserveFailure.InnerException);
+        Assert.Contains("needs 1 bytes and 0 of 512 bytes are available", failure.Message, StringComparison.Ordinal);
 
         release.Invoke(budget, [512L]);
         Assert.Equal(0L, Assert.IsType<long>(budgetType.GetField("_retainedBytes", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(budget)));

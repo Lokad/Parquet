@@ -326,10 +326,6 @@ public sealed class SafetyPolicyTests
                 "RLE/bit-packed hybrid index decoder behind the dictionary expansion boundary",
             ["Lokad.Parquet.Internal.ParquetArrayPool.Rent"] =
                 "shared pooled array rent behind the reservation boundary",
-            ["Lokad.Parquet.Internal.ParquetScanMemoryBudget.NoteTransientAttempt"] =
-                "transient pool attempt accounting behind the reservation boundary",
-            ["Lokad.Parquet.Internal.ParquetScanMemoryBudget.ThrowIfMinimumExceedsRemaining"] =
-                "minimum rent footprint check behind the reservation boundary",
             ["Lokad.Parquet.Internal.ParquetScanMemoryBudget.Reserve"] =
                 "pooled byte reservation behind the reservation boundary",
             ["Lokad.Parquet.Internal.ParquetScanEnumerable+ColumnCursor.DecodePagePayloadAsync"] =

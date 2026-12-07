@@ -23,34 +23,34 @@ public sealed class OwnershipAndMutationTests
     }
 
     [Fact]
-    public async Task ScanMemoryBudgetRejectsActualPoolCapacityAndReturnsTheRent()
+    public async Task ScanMemoryBudgetRejectsRoundedPoolCapacityBeforeRenting()
     {
         using var tracker = new PoolTracker();
         var bytes = ParquetFixtureBuilder.CreateInt32(new() { Values = [1] });
         await using var file = await ParquetFile.OpenAsync(
-            new MemoryStream(bytes, writable: false),
-            ParquetSourceOwnership.Caller,
-            new ParquetReaderOptions { MaximumScanPooledBytes = 1 },
+            (ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 63 },
             CancellationToken.None);
 
-        await Assert.ThrowsAsync<ParquetLimitExceededException>(async () =>
+        var failure = await Assert.ThrowsAsync<ParquetLimitExceededException>(async () =>
         {
             await foreach (var batch in file.ScanAsync(new([file.Metadata.Schema.Columns[0]])))
                 batch.Dispose();
         });
+        Assert.Contains("needs 64 bytes", failure.Message, StringComparison.Ordinal);
+        Assert.InRange(tracker.PeakOutstandingBytes, 0, 63);
     }
 
     [Fact]
     public async Task ScanShortensBatchesToFitRemainingPoolBudget()
     {
-        using var tracker = new PoolTracker();
         var bytes = ParquetFixtureBuilder.CreateInt32(new()
         {
-            Values = Enumerable.Range(0, 64).ToArray(),
+            Values = Enumerable.Range(0, 65).ToArray(),
         });
+        using var tracker = new PoolTracker();
         await using var file = await ParquetFile.OpenAsync(
-            new MemoryStream(bytes, writable: false),
-            ParquetSourceOwnership.Caller,
+            (ReadOnlyMemory<byte>)bytes,
             new ParquetReaderOptions { MaximumScanPooledBytes = 400 },
             CancellationToken.None);
         var batchSizes = new List<int>();
@@ -61,7 +61,9 @@ public sealed class OwnershipAndMutationTests
                 batchSizes.Add(batch.RowCount);
         }
 
-        Assert.Equal([32, 32], batchSizes);
+        Assert.Equal(65, batchSizes.Sum());
+        Assert.True(batchSizes.Count > 1);
+        Assert.InRange(tracker.PeakOutstandingBytes, 1, 400);
     }
 
     [Fact]

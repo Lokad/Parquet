@@ -6,14 +6,14 @@ internal sealed class PooledArrayOwner<T> : IDisposable
 {
     private T[]? _array;
     private readonly ParquetScanMemoryBudget _budget;
-    private readonly int _retainedBytes;
+    private readonly long _retainedBytes;
     private readonly PooledArrayOwnerCache<T>? _cache;
 
     internal PooledArrayOwner(
         T[] array,
         int length,
         ParquetScanMemoryBudget budget,
-        int retainedBytes,
+        long retainedBytes,
         PooledArrayOwnerCache<T>? cache)
     {
         _array = array;
@@ -65,35 +65,32 @@ internal sealed class PooledArrayOwner<T> : IDisposable
         }
     }
 
-    // Shared new-array acquisition behind both rent paths: minimum-capacity
-    // check, pooled rent, capacity measurement, transient accounting, reservation
-    // and rollback. Unsupported element layouts fail here before renting.
-    internal static (T[] Array, int RetainedBytes) AcquireReserved(int minimumLength, ParquetScanMemoryBudget budget)
+    // SharedArrayPool in .NET 10 and 11 uses power-of-two buckets from 16
+    // through 2^30 elements. Larger requests are allocated at their exact size.
+    internal static int GetRentalLength(int minimumLength) => minimumLength > 1 << 30
+        ? minimumLength
+        : (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, minimumLength));
+
+    internal static (T[] Array, long RetainedBytes) AcquireReserved(int minimumLength, ParquetScanMemoryBudget budget)
     {
         if (!HasMeasurableLayout)
             throw new InvalidOperationException($"Pooled arrays of {typeof(T)} have no measurable byte layout.");
-        budget.ThrowIfMinimumExceedsRemaining(checked((long)minimumLength * ElementByteSize));
-        var array = ParquetArrayPool.Rent<T>(minimumLength);
-        var retainedBytes = Buffer.ByteLength(array);
-        budget.NoteTransientAttempt(retainedBytes);
-        if (retainedBytes > budget.MaximumBytes)
-        {
-            ParquetArrayPool.Return(array);
-            throw new ParquetLimitExceededException("A scan exceeds its configured pooled-memory limit.");
-        }
-        var reserved = false;
+        var capacity = GetRentalLength(minimumLength);
+        var retainedBytes = (long)capacity * ElementByteSize;
+        budget.Reserve(retainedBytes);
         try
         {
-            budget.Reserve(retainedBytes);
-            reserved = true;
+            var array = ParquetArrayPool.Rent<T>(minimumLength);
+            if (array.Length != capacity)
+            {
+                ParquetArrayPool.Return(array);
+                throw new InvalidOperationException("The shared array pool returned an unexpected capacity.");
+            }
             return (array, retainedBytes);
         }
         catch
         {
-            if (reserved)
-                ReturnAndRelease(array, budget, retainedBytes);
-            else
-                ParquetArrayPool.Return(array);
+            budget.Release(retainedBytes);
             throw;
         }
     }
@@ -114,7 +111,7 @@ internal sealed class PooledArrayOwner<T> : IDisposable
     internal static void ReturnAndRelease(
         T[] array,
         ParquetScanMemoryBudget budget,
-        int retainedBytes)
+        long retainedBytes)
     {
         // Pool return clears input-derived contents; budget release must still run if instrumentation fails.
         try
@@ -153,7 +150,7 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
     private readonly ParquetScanMemoryBudget _budget;
     private readonly object _lock = new();
     private T[]? _array;
-    private int _retainedBytes;
+    private long _retainedBytes;
     private bool _disposed;
 
     public PooledArrayOwnerCache(ParquetScanMemoryBudget budget) => _budget = budget;
@@ -172,7 +169,7 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         var minimumLength = Math.Max(length, 1);
         T[]? released = null;
-        var releasedBytes = 0;
+        var releasedBytes = 0L;
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
@@ -180,7 +177,7 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
             // A page payload or column buffer can remain live across batches.
             // Only temporary header probes may reuse a larger bucket.
             if (cached is not null && cached.Length >= minimumLength &&
-                (allowOversized || cached.Length <= BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, minimumLength))))
+                (allowOversized || cached.Length <= PooledArrayOwner<T>.GetRentalLength(minimumLength)))
             {
                 _array = null;
                 var retainedBytes = _retainedBytes;
@@ -217,7 +214,7 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
     public void Dispose()
     {
         T[]? array;
-        int retainedBytes;
+        long retainedBytes;
         // File disposal may race the final return of a yielded batch, but decoding itself remains sequential.
         lock (_lock)
         {
@@ -239,7 +236,7 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
     public bool EvictIdle()
     {
         T[]? array;
-        int retainedBytes;
+        long retainedBytes;
         lock (_lock)
         {
             array = _array;
@@ -255,10 +252,10 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
 
     // File-owned caches retain one array outside the shared pool; evicted or
     // disposed arrays return to the shared pool cleared via ReturnAndRelease.
-    internal void Return(T[] array, int retainedBytes)
+    internal void Return(T[] array, long retainedBytes)
     {
         T[]? released;
-        int releasedBytes;
+        long releasedBytes;
         lock (_lock)
         {
             if (_disposed)
