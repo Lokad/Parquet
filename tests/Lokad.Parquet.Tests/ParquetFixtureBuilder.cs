@@ -118,6 +118,8 @@ internal sealed class FixtureBinaryColumn
     public required int PhysicalTypeCode { get; init; }
     public int? TypeLength { get; init; }
     public Array? PhysicalValues { get; init; }
+    public byte[][]? DictionaryValues { get; init; }
+    public int[]? DictionaryIndices { get; init; }
     // Per-page value payloads for multi-page chunks; exactly one of
     // PhysicalValues and Pages carries the rows.
     public byte[][][]? Pages { get; init; }
@@ -569,9 +571,12 @@ internal static class ParquetFixtureBuilder
             throw new ArgumentException("Every generated column needs the same row count.", nameof(columns));
 
         var chunks = new byte[columns.Length][];
+        var dataPageOffsets = new int[columns.Length];
         for (var columnIndex = 0; columnIndex < columns.Length; columnIndex++)
         {
             var column = columns[columnIndex];
+            if (column.Pages is not null && column.DictionaryValues is not null)
+                throw new ArgumentException("Dictionary fixtures take a single data page.", nameof(columns));
             Array[] pages = column.Pages is null ? [column.PhysicalValues ?? throw new ArgumentException("A generated binary column needs values or pages.", nameof(columns))] : column.Pages;
             using var chunk = new MemoryStream();
             foreach (Array pageValues in pages)
@@ -583,10 +588,10 @@ internal static class ParquetFixtureBuilder
                     ParquetRepetition.Required,
                     null,
                     FixturePageVersion.DataPageV1,
-                    null,
-                    null,
+                    column.DictionaryValues,
+                    column.DictionaryIndices,
                     FixtureDictionaryMode.BeforeDataPage,
-                    false,
+                    true,
                     false,
                     null,
                     false,
@@ -594,6 +599,8 @@ internal static class ParquetFixtureBuilder
                     ParquetCompressionCodec.Uncompressed,
                     FixtureCrcMode.Absent,
                     null);
+                if (page.DictionaryPageOffset.HasValue)
+                    dataPageOffsets[columnIndex] = page.DataPageOffset;
                 chunk.Write(page.Bytes);
             }
 
@@ -643,13 +650,17 @@ internal static class ParquetFixtureBuilder
                     {
                         short metadata = 0;
                         footer.Int32Field(ref metadata, 1, columns[columnIndex].PhysicalTypeCode);
-                        footer.Int32ListField(ref metadata, 2, [(int)ParquetEncoding.Plain]);
+                        footer.Int32ListField(ref metadata, 2, dataPageOffsets[columnIndex] == 0
+                            ? [(int)ParquetEncoding.Plain]
+                            : [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLengthDictionary]);
                         footer.StringListField(ref metadata, 3, [columns[columnIndex].Name]);
                         footer.Int32Field(ref metadata, 4, (int)columns[columnIndex].FooterCodec);
                         footer.Int64Field(ref metadata, 5, rowCount);
                         footer.Int64Field(ref metadata, 6, chunks[columnIndex].Length);
                         footer.Int64Field(ref metadata, 7, chunks[columnIndex].Length);
-                        footer.Int64Field(ref metadata, 9, chunkOffsets[columnIndex]);
+                        footer.Int64Field(ref metadata, 9, chunkOffsets[columnIndex] + dataPageOffsets[columnIndex]);
+                        if (dataPageOffsets[columnIndex] != 0)
+                            footer.Int64Field(ref metadata, 11, chunkOffsets[columnIndex]);
                         footer.Stop();
                     });
                     footer.Stop();

@@ -100,12 +100,16 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                     scanCancellation,
                     enumerationCancellation,
                     file.DisposalToken);
+                // Leave room for page buffers and copies when column batches
+                // end at different rows. A single value can exceed this target.
+                var targetBinaryBatchBytes = Math.Max(1L, _memoryBudget.MaximumBytes / 2 / ordinals.Length);
+                var services = new ParquetScanEnumerable.ScanCursorServices(file, options, targetBinaryBatchBytes);
                 for (var index = 0; index < ordinals.Length; index++)
                 {
                     var column = file.Metadata.Schema.Columns[ordinals[index]];
                     _ownerCapacity += column.SchemaElement.MaximumRepetitionLevel == 0 ? 3 : 5;
                     _enumerators[index] = new ParquetScanEnumerable.ColumnCursor(
-                        new ParquetScanEnumerable.ScanCursorServices(file, options),
+                        services,
                         column,
                         selectedRowGroups,
                         _cancellationToken,

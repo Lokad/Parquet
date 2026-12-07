@@ -306,16 +306,14 @@ public sealed class SafetyPolicyTests
                 "typed page-value access shared by partial batch copies",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.DecodePage"] =
                 "row-group dictionary page decoding behind the scan cursor",
-            ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandDataPage"] =
-                "dictionary-encoded data page expansion behind the scan cursor",
+            ["Lokad.Parquet.Internal.ScanDictionaryDecoder.DecodeDataPage"] =
+                "dictionary-encoded data page decoding behind the scan cursor",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.Reset"] =
                 "row-group dictionary store release on page progression",
-            ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandBinaryDictionary"] =
-                "variable-width dictionary expansion for one physical layout",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandFixedDictionary"] =
                 "fixed-width dictionary expansion for one physical layout",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.GetBinaryEntry"] =
-                "validated repeated-page lookup without transferring dictionary ownership",
+                "binary dictionary lookup without transferring dictionary ownership",
             ["Lokad.Parquet.Internal.RepeatedBinaryPage.Decode"] =
                 "bounded repeated level and binary page decoding behind the scan cursor",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandValues"] =

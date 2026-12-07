@@ -5,6 +5,8 @@
 - Read Zstandard pages on .NET 11 using the standard runtime decoder.
 - Project nested BYTE_ARRAY leaves with one repeated group into row-aligned
   batches with definition levels and byte offsets.
+- Materialize flat dictionary-encoded BYTE_ARRAY values per batch to reduce
+  pooled memory use during wide projected scans.
 
 ## 0.2.0 - 2026-11-19
 

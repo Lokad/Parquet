@@ -39,7 +39,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         var plan = BuildPlan();
         // Register before evicting idle caches so a rejected overlap leaves them alone.
         var cursor = new ColumnCursor(
-            new ScanCursorServices(_file, _options),
+            new ScanCursorServices(_file, _options, _file.Options.MaximumBinaryBatchBytes),
             plan.Column,
             plan.RowGroups,
             _cancellationToken,
@@ -232,6 +232,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private readonly CancellationTokenSource? _linkedCancellation;
         private readonly CancellationToken _cancellationToken;
         private readonly ParquetScanMemoryBudget _memoryBudget;
+        private readonly long _targetBinaryBatchBytes;
         private readonly PooledArrayOwnerCache<byte> _pagePayloadCache;
         private readonly ScanLifetimeOwnership _lifetimeOwnership;
         private readonly int _repeatedDefinition;
@@ -255,6 +256,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private PageValidityState _pageValidity;
         private PooledArrayOwner<int>? _pageBinaryOffsets;
         private PooledArrayOwner<byte>? _pageBinaryPayload;
+        private PooledArrayOwner<int>? _pageBinaryDictionaryIndices;
         private RepeatedBinaryPage? _pageRepeatedBinary;
         private PooledArrayOwner<byte>? _pageFixedPayload;
         private int _pageFixedWidth;
@@ -287,6 +289,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             _file = services.File;
             _options = services.Options;
             _memoryBudget = services.File.ScanMemoryBudget;
+            _targetBinaryBatchBytes = services.TargetBinaryBatchBytes;
             _pagePayloadCache = services.File.PagePayloadCache;
             _lifetimeOwnership = lifetimeOwnership;
             _column = column;
@@ -354,7 +357,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 while (true)
                 {
                     if ((_pagePayloadLease.HasPayload || _pageValues.HasValues ||
-                        _pageBinaryOffsets is not null || _pageFixedPayload is not null || _pageRepeatedBinary is not null) &&
+                        _pageBinaryOffsets is not null || _pageBinaryDictionaryIndices is not null ||
+                        _pageFixedPayload is not null || _pageRepeatedBinary is not null) &&
                         TryCreateBatchFromPage(out var batch))
                     {
                         // Pre-publication boundary: a token cancelled during decoding must
@@ -734,7 +738,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         }
                         else if (plan.DictionaryEncoded)
                         {
-                            _dictionaryDecoder.ExpandDataPage(header, decodedMemory.Span, valueCount, plan.PhysicalType, _file.Options, _memoryBudget, ref _pageValues, ref _pageValidity, ref _pageBinaryOffsets, ref _pageBinaryPayload, ref _pageFixedPayload, ref _pageFixedWidth, CurrentPageLocation(), _cancellationToken);
+                            _dictionaryDecoder.DecodeDataPage(header, decodedMemory.Span, valueCount, plan.PhysicalType, _file.Options, _memoryBudget, ref _pageValues, ref _pageValidity, ref _pageBinaryDictionaryIndices, ref _pageFixedPayload, ref _pageFixedWidth, CurrentPageLocation(), _cancellationToken);
                         }
                         else if (plan.PhysicalType == ParquetPhysicalType.ByteArray)
                         {
@@ -1029,25 +1033,57 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
 
             DecodedColumnBatch CreateBinaryBatch(long candidate, int sourceIndex, ref int count)
             {
-                var sourceOffsets = (_pageBinaryOffsets ??
-                    throw new InvalidOperationException("A decoded BYTE_ARRAY page has no offsets.")).Memory.Span;
-                var baseOffset = sourceOffsets[sourceIndex];
-                var low = 0;
-                var high = count;
-                while (low < high)
+                var location = ParquetErrorLocation.AtRowGroupColumnPage(_plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal - 1);
+                ReadOnlySpan<int> sourceOffsets = default;
+                ReadOnlySpan<int> dictionaryIndices = default;
+                ReadOnlySpan<int> dictionaryOffsets = default;
+                ReadOnlySpan<byte> dictionaryPayload = default;
+                var baseOffset = 0;
+                int payloadLength;
+                if (_pageBinaryDictionaryIndices is { } indices)
                 {
-                    var middle = low + ((high - low + 1) >> 1);
-                    if (sourceOffsets[sourceIndex + middle] - baseOffset <= _file.Options.MaximumBinaryBatchBytes)
-                        low = middle;
-                    else
-                        high = middle - 1;
+                    dictionaryIndices = indices.Memory.Span.Slice(sourceIndex, count);
+                    _dictionaryDecoder.GetBinaryDictionary(out dictionaryOffsets, out dictionaryPayload);
+                    var maximum = _file.Options.MaximumBinaryBatchBytes;
+                    var target = Math.Min(maximum, _targetBinaryBatchBytes);
+                    var first = dictionaryIndices[0];
+                    payloadLength = first < 0 ? 0 : dictionaryOffsets[first + 1] - dictionaryOffsets[first];
+                    if (payloadLength > maximum)
+                        throw new ParquetLimitExceededException("One binary value exceeds the configured batch payload limit.", location);
+                    var fit = 1;
+                    while (fit < dictionaryIndices.Length)
+                    {
+                        if ((fit & 1023) == 0)
+                            _cancellationToken.ThrowIfCancellationRequested();
+                        var index = dictionaryIndices[fit];
+                        var valueLength = index < 0 ? 0 : dictionaryOffsets[index + 1] - dictionaryOffsets[index];
+                        if (valueLength > target - payloadLength)
+                            break;
+                        payloadLength += valueLength;
+                        fit++;
+                    }
+                    count = fit;
                 }
-                if (low == 0)
-                    throw new ParquetLimitExceededException(
-                        "One binary value exceeds the configured batch payload limit.",
-                        ParquetErrorLocation.AtRowGroupColumnPage(_plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal - 1));
-                count = low;
-                var payloadLength = sourceOffsets[sourceIndex + count] - baseOffset;
+                else
+                {
+                    sourceOffsets = (_pageBinaryOffsets ??
+                        throw new InvalidOperationException("A decoded BYTE_ARRAY page has no offsets.")).Memory.Span;
+                    baseOffset = sourceOffsets[sourceIndex];
+                    var low = 0;
+                    var high = count;
+                    while (low < high)
+                    {
+                        var middle = low + ((high - low + 1) >> 1);
+                        if (sourceOffsets[sourceIndex + middle] - baseOffset <= _file.Options.MaximumBinaryBatchBytes)
+                            low = middle;
+                        else
+                            high = middle - 1;
+                    }
+                    count = low;
+                    payloadLength = sourceOffsets[sourceIndex + count] - baseOffset;
+                }
+                if (count == 0)
+                    throw new ParquetLimitExceededException("One binary value exceeds the configured batch payload limit.", location);
 
                 // A complete page transfers decoded storage into the batch without copying;
                 // partial selections use the copy path below.
@@ -1097,11 +1133,34 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     payload = payloadLength == 0
                         ? null
                         : PooledArrayOwner<byte>.Rent(payloadLength, _memoryBudget);
-                    CopyBinaryOffsets(sourceOffsets.Slice(sourceIndex, count + 1), offsets.Memory.Span, _cancellationToken);
-                    if (payload is not null)
-                        (_pageBinaryPayload ??
-                            throw new InvalidOperationException("A decoded BYTE_ARRAY page has no payload."))
-                        .Memory.Span.Slice(baseOffset, payloadLength).CopyTo(payload.Memory.Span);
+                    if (dictionaryIndices.IsEmpty)
+                    {
+                        CopyBinaryOffsets(sourceOffsets.Slice(sourceIndex, count + 1), offsets.Memory.Span, _cancellationToken);
+                        if (payload is not null)
+                            (_pageBinaryPayload ??
+                                throw new InvalidOperationException("A decoded BYTE_ARRAY page has no payload."))
+                            .Memory.Span.Slice(baseOffset, payloadLength).CopyTo(payload.Memory.Span);
+                    }
+                    else
+                    {
+                        var outputOffsets = offsets.Memory.Span;
+                        var output = payload is null ? Span<byte>.Empty : payload.Memory.Span;
+                        var written = 0;
+                        outputOffsets[0] = 0;
+                        for (var row = 0; row < count; row++)
+                        {
+                            if ((row & 1023) == 0)
+                                _cancellationToken.ThrowIfCancellationRequested();
+                            var index = dictionaryIndices[row];
+                            if (index >= 0)
+                            {
+                                var value = dictionaryPayload[dictionaryOffsets[index]..dictionaryOffsets[index + 1]];
+                                value.CopyTo(output[written..]);
+                                written += value.Length;
+                            }
+                            outputOffsets[row + 1] = written;
+                        }
+                    }
                     validityOwner = CreateBatchValidity(sourceIndex, count, out var validityBits, out var allValid);
 
                     var lifetime = new BatchLifetime();
@@ -2087,6 +2146,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             _pageBinaryOffsets = null;
             OwnerDisposal.Dispose(_pageBinaryPayload, ref failure);
             _pageBinaryPayload = null;
+            OwnerDisposal.Dispose(_pageBinaryDictionaryIndices, ref failure);
+            _pageBinaryDictionaryIndices = null;
             OwnerDisposal.Dispose(_pageRepeatedBinary, ref failure);
             _pageRepeatedBinary = null;
             OwnerDisposal.Dispose(_pageFixedPayload, ref failure);
@@ -2352,7 +2413,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
     private readonly record struct ScanPlan(ParquetColumn Column, ScanRowGroup[] RowGroups);
 
     // Narrowed cursor inputs: the shared scan services travel as one value together with the per-column plan.
-    internal readonly record struct ScanCursorServices(ParquetFile File, ParquetScanOptions Options);
+    internal readonly record struct ScanCursorServices(ParquetFile File, ParquetScanOptions Options, long TargetBinaryBatchBytes);
     internal enum ScanLifetimeOwnership { Enumerator, Coordinator }
     internal readonly record struct ScanRowGroup(ParquetRowGroup RowGroup, long StartInGroup, long Count);
 }

@@ -5,6 +5,82 @@ using System.Reflection;
 
 public sealed class ScanMemoryFeasibilityTests
 {
+    [Theory]
+    [InlineData(65536)]
+    [InlineData(32)]
+    public async Task WideBinaryDictionaryProjectionFitsSharedBudget(int targetBatchRows)
+    {
+        using var tracker = new PoolTracker();
+        const int rowCount = 512;
+        const int columnCount = 8;
+        const int valueLength = 512;
+        var dictionary = new[] { new byte[valueLength], new byte[valueLength] };
+        dictionary[1][^1] = 1;
+        var bytes = ParquetFixtureBuilder.CreateBinaryColumns(Enumerable.Range(0, columnCount)
+            .Select(CreateColumn).ToArray());
+
+        var options = new ParquetReaderOptions { MaximumScanPooledBytes = 1024 * 1024 };
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes, options, CancellationToken.None);
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, null, targetBatchRows);
+        long offset = 0;
+        await foreach (var batch in file.ScanAsync(scan))
+        {
+            using (batch)
+            {
+                Assert.Equal(offset, batch.RowOffset);
+                Assert.InRange(batch.RowCount, 1, targetBatchRows);
+                Assert.Equal(columnCount, batch.Columns.Count);
+                for (var column = 0; column < columnCount; column++)
+                {
+                    var binary = Assert.IsType<ParquetBinaryColumnBatch>(batch.Columns[column]);
+                    Assert.True(binary.Validity.IsAllValid);
+                    Assert.Equal(batch.RowCount * valueLength, binary.Payload.Length);
+                    for (var row = 0; row < batch.RowCount; row++)
+                    {
+                        var start = binary.Offsets.Span[row];
+                        var end = binary.Offsets.Span[row + 1];
+                        Assert.True(binary.Payload.Span[start..end].SequenceEqual(dictionary[(offset + row + column) % 2]));
+                    }
+                }
+                offset += batch.RowCount;
+            }
+        }
+        Assert.Equal(rowCount, offset);
+
+        FixtureBinaryColumn CreateColumn(int column)
+        {
+            var indices = Enumerable.Range(0, rowCount).Select(row => (row + column) % 2).ToArray();
+            return new FixtureBinaryColumn
+            {
+                Name = $"c{column}",
+                PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray,
+                PhysicalValues = indices.Select(index => dictionary[index]).ToArray(),
+                DictionaryValues = dictionary,
+                DictionaryIndices = indices,
+            };
+        }
+    }
+
+    [Fact]
+    public async Task BinaryDictionaryRejectsInvalidIndexOutsideSelectedRows()
+    {
+        using var tracker = new PoolTracker();
+        byte[][] dictionary = [[10], [20], [30]];
+        var bytes = ParquetFixtureBuilder.CreateInt32(new()
+        {
+            PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray,
+            PhysicalValues = new byte[][] { dictionary[0], dictionary[1] },
+            DictionaryValues = dictionary,
+            DictionaryIndices = [0, 3],
+        });
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes, ParquetReaderOptions.Default, CancellationToken.None);
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, new ParquetRowRange(0, 1), 1);
+        await using var enumerator = file.ScanAsync(scan).GetAsyncEnumerator();
+        var error = await Assert.ThrowsAsync<ParquetFormatException>(async () => await enumerator.MoveNextAsync());
+        Assert.Equal(0, error.ColumnOrdinal);
+        Assert.Equal(1, error.PageOrdinal);
+    }
+
     [Fact]
     public async Task MalformedPageValueCountFailsBeforeDisproportionateRent()
     {
