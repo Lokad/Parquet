@@ -425,10 +425,13 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 }
                 catch
                 {
-                    // Best-effort rollback preserves the primary copy error.
+                    // The coordinator owns staged source batches until this
+                    // method returns successfully. A smaller retry still needs them.
                     try { lifetime.Dispose(); } catch (Exception) { }
                     for (var ownerIndex = 0; ownerIndex < ownerCount; ownerIndex++)
                     {
+                        if (ownerStore[ownerIndex] is DecodedColumnBatch)
+                            continue;
                         try { ownerStore[ownerIndex].Dispose(); } catch (Exception) { }
                     }
 
@@ -486,8 +489,8 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
             {
                 _cancellationToken.ThrowIfCancellationRequested();
                 var owner = PooledArrayOwner<T>.Rent(rowCount, _memoryBudget);
-                source.Values.Span.Slice(sourceOffset, rowCount).CopyTo(owner.Memory.Span);
                 ownerStore[ownerCount++] = owner;
+                source.Values.Span.Slice(sourceOffset, rowCount).CopyTo(owner.Memory.Span);
                 return new ParquetPrimitiveColumnBatch<T>(lifetime, source.Column, owner.Memory, validity);
             }
 

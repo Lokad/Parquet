@@ -3,6 +3,40 @@ namespace Lokad.Parquet.Tests;
 public sealed class WholePageTransferTests
 {
     [Fact]
+    public async Task MixedProjectionRetriesAfterCopyExhaustsBudget()
+    {
+        using var tracker = new PoolTracker();
+        var shortValue = new byte[16];
+        var longValues = Enumerable.Range(1, 4).Select(value => Enumerable.Repeat((byte)value, 256).ToArray()).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateBinaryColumns([
+            new FixtureBinaryColumn { Name = "a", PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray, Pages = [[shortValue, shortValue], [shortValue, shortValue]] },
+            new FixtureBinaryColumn { Name = "b", PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray, PhysicalValues = longValues },
+        ]);
+        // The source pages fit. The first two-row projected copy does not,
+        // while copying one row from both live sources can succeed.
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 1900 }, CancellationToken.None);
+        var rows = 0;
+        await foreach (var batch in file.ScanAsync(new(file.Metadata.Schema.Columns)))
+        {
+            using (batch)
+            {
+                if (rows == 0)
+                    Assert.Equal(1, batch.RowCount);
+                Assert.Equal(rows, batch.RowOffset);
+                var first = Assert.IsType<ParquetBinaryColumnBatch>(batch.Columns[0]);
+                var second = Assert.IsType<ParquetBinaryColumnBatch>(batch.Columns[1]);
+                Assert.Equal(batch.RowCount * shortValue.Length, first.Payload.Length);
+                for (var index = 0; index < batch.RowCount; index++)
+                    Assert.True(second.Payload.Span[second.Offsets.Span[index]..second.Offsets.Span[index + 1]]
+                        .SequenceEqual(longValues[rows + index]));
+                rows += batch.RowCount;
+            }
+        }
+        Assert.Equal(longValues.Length, rows);
+    }
+
+    [Fact]
     public async Task BinaryWholePageBatchTransfersDecodedStorage()
     {
         using var tracker = new PoolTracker();
