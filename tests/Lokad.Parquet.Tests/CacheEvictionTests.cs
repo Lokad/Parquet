@@ -5,6 +5,36 @@ using System.Reflection;
 public sealed class CacheEvictionTests
 {
     [Fact]
+    public async Task WarmedWideColumnBufferDoesNotBlockNarrowProjection()
+    {
+        using var tracker = new PoolTracker();
+        var values = Enumerable.Range(1, 128).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateRequiredInt32Columns([
+            new RequiredInt32FixtureColumn { Name = "a", Pages = [values] },
+            new RequiredInt32FixtureColumn { Name = "b", Pages = [values] },
+        ]);
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 768 }, CancellationToken.None);
+        var columns = file.Metadata.Schema.Columns;
+        await foreach (var batch in file.ScanAsync(new([columns[0]])))
+        {
+            using (batch)
+                Assert.Equal(values.Length, batch.RowCount);
+        }
+
+        var scan = new ParquetScanOptions(columns, null, new ParquetRowRange(0, 1), 1);
+        await using var enumerator = file.ScanAsync(scan).GetAsyncEnumerator();
+        Assert.True(await enumerator.MoveNextAsync());
+        using (var batch = enumerator.Current)
+        {
+            Assert.Equal(1, batch.RowCount);
+            Assert.Equal(2, batch.Columns.Count);
+            Assert.All(batch.Columns, column => Assert.Equal(1, Assert.IsType<ParquetPrimitiveColumnBatch<int>>(column).Values.Span[0]));
+        }
+        Assert.False(await enumerator.MoveNextAsync());
+    }
+
+    [Fact]
     public async Task SecondProjectionSucceedsAfterFirstColumnCacheEvicted()
     {
         using var tracker = new PoolTracker();

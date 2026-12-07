@@ -150,11 +150,16 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
 {
     private readonly ParquetScanMemoryBudget _budget;
     private readonly object _lock = new();
+    private readonly bool _trimOversizedArrays;
     private T[]? _array;
     private int _retainedBytes;
     private bool _disposed;
 
-    public PooledArrayOwnerCache(ParquetScanMemoryBudget budget) => _budget = budget;
+    public PooledArrayOwnerCache(ParquetScanMemoryBudget budget, bool trimOversizedArrays)
+    {
+        _budget = budget;
+        _trimOversizedArrays = trimOversizedArrays;
+    }
 
     PooledArrayOwner<TRequested> IColumnValueCache.Rent<TRequested>(int length)
     {
@@ -167,13 +172,16 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         var minimumLength = Math.Max(length, 1);
-        T[]? undersized = null;
-        var undersizedBytes = 0;
+        T[]? released = null;
+        var releasedBytes = 0;
         lock (_lock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var cached = _array;
-            if (cached is not null && cached.Length >= minimumLength)
+            // Typed column requests can shrink sharply between row groups or
+            // scans. Keep normal bucket reuse while dropping outliers.
+            if (cached is not null && cached.Length >= minimumLength &&
+                (!_trimOversizedArrays || cached.Length <= Math.Max(16L, 4L * minimumLength)))
             {
                 _array = null;
                 var retainedBytes = _retainedBytes;
@@ -182,14 +190,14 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
             }
             if (cached is not null)
             {
-                undersized = cached;
-                undersizedBytes = _retainedBytes;
+                released = cached;
+                releasedBytes = _retainedBytes;
                 _array = null;
                 _retainedBytes = 0;
             }
         }
-        if (undersized is not null)
-            PooledArrayOwner<T>.ReturnAndRelease(undersized, _budget, undersizedBytes);
+        if (released is not null)
+            PooledArrayOwner<T>.ReturnAndRelease(released, _budget, releasedBytes);
 
         var (array, bytes) = PooledArrayOwner<T>.AcquireReserved(minimumLength, _budget);
         try

@@ -380,12 +380,24 @@ public sealed class ParquetFile : IAsyncDisposable
             if (budget is not null)
                 return budget;
 
-            budget = new ParquetScanMemoryBudget(Options.MaximumScanPooledBytes);
-            _pagePayloadCache = new PooledArrayOwnerCache<byte>(budget);
+            budget = new ParquetScanMemoryBudget(Options.MaximumScanPooledBytes) { EvictIdleBuffers = EvictIdleScanBuffers };
+            _pagePayloadCache = new PooledArrayOwnerCache<byte>(budget, trimOversizedArrays: false);
             _cacheProvider = new ColumnCacheProvider(this);
             _columnValueCaches = new IColumnValueCache?[Metadata.Schema.Columns.Count];
             _scanMemoryBudget = budget;
             return budget;
+        }
+
+        // Called only during a scan operation, outside any individual cache lock.
+        // Live page and batch owners keep their reservations.
+        void EvictIdleScanBuffers()
+        {
+            _pagePayloadCache?.EvictIdle();
+            if (_columnValueCaches is { } caches)
+            {
+                foreach (var cache in caches)
+                    cache?.EvictIdle();
+            }
         }
     }
 
@@ -408,7 +420,7 @@ public sealed class ParquetFile : IAsyncDisposable
         var existing = caches[column.Ordinal];
         if (existing is null)
         {
-            var created = new PooledArrayOwnerCache<T>(budget);
+            var created = new PooledArrayOwnerCache<T>(budget, trimOversizedArrays: true);
             caches[column.Ordinal] = created;
             return created.Rent(length);
         }

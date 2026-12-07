@@ -31,9 +31,8 @@ public sealed class SecondRentOwnershipTests
         using var tracker = new PoolTracker();
         var bytes = ParquetFixtureBuilder.CreateInt32(new() { PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray, PhysicalValues = new byte[][] { new byte[17], new byte[17], new byte[17] } });
         await using (var file = await ParquetFile.OpenAsync(
-            new MemoryStream(bytes, writable: false),
-            ParquetSourceOwnership.Caller,
-            new ParquetReaderOptions { MaximumScanPooledBytes = 336 },
+            (ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 207 },
             CancellationToken.None))
         {
             await Assert.ThrowsAsync<ParquetLimitExceededException>(async () =>

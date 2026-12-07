@@ -15,7 +15,7 @@ public sealed class WholePageTransferTests
         // The source pages fit. The first two-row projected copy does not,
         // while copying one row from both live sources can succeed.
         await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
-            new ParquetReaderOptions { MaximumScanPooledBytes = 1900 }, CancellationToken.None);
+            new ParquetReaderOptions { MaximumScanPooledBytes = 1644 }, CancellationToken.None);
         var rows = 0;
         await foreach (var batch in file.ScanAsync(new(file.Metadata.Schema.Columns)))
         {

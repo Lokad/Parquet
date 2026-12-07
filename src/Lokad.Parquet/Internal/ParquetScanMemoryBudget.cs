@@ -11,6 +11,8 @@ internal sealed class ParquetScanMemoryBudget
 
     public long MaximumBytes => _maximumBytes;
 
+    internal Action? EvictIdleBuffers { get; init; }
+
     public long PeakRetainedBytes => Interlocked.Read(ref _peakRetainedBytes);
 
     public long PeakTransientBytes => Interlocked.Read(ref _peakTransientBytes);
@@ -36,6 +38,9 @@ internal sealed class ParquetScanMemoryBudget
     public void ThrowIfMinimumExceedsRemaining(long minimumBytes)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(minimumBytes);
+        if (minimumBytes <= _maximumBytes - Interlocked.Read(ref _retainedBytes))
+            return;
+        EvictIdleBuffers?.Invoke();
         if (minimumBytes > _maximumBytes - Interlocked.Read(ref _retainedBytes))
             throw new ParquetLimitExceededException("A scan exceeds its configured pooled-memory limit.");
     }
@@ -54,11 +59,18 @@ internal sealed class ParquetScanMemoryBudget
         }
 
         ArgumentOutOfRangeException.ThrowIfNegative(byteCount);
+        var evict = EvictIdleBuffers;
         while (true)
         {
             var retained = Interlocked.Read(ref _retainedBytes);
             if (byteCount > _maximumBytes - retained)
-                throw new ParquetLimitExceededException("A scan exceeds its configured pooled-memory limit.");
+            {
+                if (evict is null)
+                    throw new ParquetLimitExceededException("A scan exceeds its configured pooled-memory limit.");
+                evict();
+                evict = null;
+                continue;
+            }
             var next = retained + byteCount;
             if (Interlocked.CompareExchange(ref _retainedBytes, next, retained) != retained)
                 continue;
