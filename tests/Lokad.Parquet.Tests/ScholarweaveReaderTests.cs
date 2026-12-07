@@ -254,13 +254,34 @@ public sealed class ScholarweaveReaderTests
     }
 #endif
 
+    [Fact]
+    public async Task UnknownAncestorRepetitionIsInspectableAndPreventsScanning()
+    {
+        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: false,
+            ["values"], null, 1, (ParquetRepetition)42);
+        await using var file = await ParquetFile.OpenAsync(fixture);
+        var column = Assert.Single(file.Metadata.Schema.Columns);
+        Assert.Equal(42, file.Metadata.Schema.Elements[1].RepetitionCode);
+        Assert.Null(file.Metadata.Schema.Elements[1].Repetition);
+        Assert.False(column.IsReadable);
+        Assert.Contains("ancestor", column.UnsupportedReason, StringComparison.Ordinal);
+
+        var exception = Assert.Throws<ParquetUnsupportedFeatureException>(() =>
+            file.ScanAsync(new([column])).GetAsyncEnumerator());
+        Assert.Equal(column.Ordinal, exception.ColumnOrdinal);
+    }
+
     private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing) =>
         RepeatedFixture(v2, malformed, zstandard, trailing, ["versions"], null);
 
     private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue) =>
         RepeatedFixture(v2, malformed, zstandard, trailing, columns, dictionaryValue, dictionaryValue is null ? 1 : 16);
 
-    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue, int blocks)
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue, int blocks) =>
+        RepeatedFixture(v2, malformed, zstandard, trailing, columns, dictionaryValue, blocks, ParquetRepetition.Optional);
+
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue, int blocks,
+        ParquetRepetition outerRepetition)
     {
         byte[] repetitions = [2, 0, 2, 1, 8, 0];
         byte[] definitions = [2, malformed && dictionaryValue is null ? (byte)0 : (byte)4, 2, 3, 2, 0, 2, 1, 2, 2, 2, 4];
@@ -337,7 +358,7 @@ public sealed class ScholarweaveReaderTests
             Element("schema", null, columns.Length);
             foreach (var column in columns)
             {
-                Element(column, ParquetRepetition.Optional, 1);
+                Element(column, outerRepetition, 1);
                 Element("list", ParquetRepetition.Repeated, 1);
                 Element("item", ParquetRepetition.Optional, 1);
                 Element("version", ParquetRepetition.Optional, null);

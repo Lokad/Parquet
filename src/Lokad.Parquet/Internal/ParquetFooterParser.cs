@@ -976,7 +976,7 @@ internal static class ParquetFooterParser
             var rootAnnotation = ResolveAnnotation(root);
             elements[0] = BuildElement(root, 0, null, [], rootAnnotation, 0, 0);
             if (root.ChildCount.Value > 0)
-                stack[stackCount++] = new SchemaFrame(0, root.ChildCount.Value);
+                stack[stackCount++] = new SchemaFrame(0, root.ChildCount.Value, HasUnknownRepetition: false);
 
             for (var i = 1; i < wire.Length; i++)
             {
@@ -988,7 +988,7 @@ internal static class ParquetFooterParser
                     throw new ParquetFormatException("The flattened schema contains an orphan element.", ParquetErrorLocation.AtOffset(footerOffset));
 
                 var parent = stack[stackCount - 1];
-                stack[stackCount - 1] = new SchemaFrame(parent.ElementOrdinal, parent.RemainingChildren - 1);
+                stack[stackCount - 1] = parent with { RemainingChildren = parent.RemainingChildren - 1 };
                 var current = wire[i];
                 if (current.RepetitionCode is null)
                     throw new ParquetFormatException("A non-root schema element lacks repetition metadata.", ParquetErrorLocation.AtOffset(footerOffset));
@@ -1020,7 +1020,9 @@ internal static class ParquetFooterParser
                 {
                     if (columnCount >= options.MaximumLeafColumns)
                         throw new ParquetLimitExceededException("The schema exceeds the configured leaf-column limit.", ParquetErrorLocation.AtOffset(footerOffset));
-                    var reason = GetUnsupportedReason(element);
+                    var reason = parent.HasUnknownRepetition
+                        ? "An ancestor uses an unknown repetition mode."
+                        : GetUnsupportedReason(element);
                     columnStorage[columnCount] = new ParquetColumn(columnCount, element, reason is null, reason);
                     columnCount++;
                 }
@@ -1029,7 +1031,7 @@ internal static class ParquetFooterParser
                     // Schema-tree depth deliberately shares MaximumThriftDepth to bound nesting without a separate option.
                     if (stackCount + 1 > options.MaximumThriftDepth)
                         throw new ParquetLimitExceededException("The schema exceeds the configured nesting depth.", ParquetErrorLocation.AtOffset(footerOffset));
-                    stack[stackCount++] = new SchemaFrame(i, childCount);
+                    stack[stackCount++] = new SchemaFrame(i, childCount, parent.HasUnknownRepetition || element.Repetition is null);
                 }
             }
 
@@ -1477,5 +1479,5 @@ internal static class ParquetFooterParser
     private readonly record struct ResolvedAnnotation(
         ParquetAnnotationStatus Status,
         ParquetSemanticAnnotation? Semantic);
-    private readonly record struct SchemaFrame(int ElementOrdinal, int RemainingChildren);
+    private readonly record struct SchemaFrame(int ElementOrdinal, int RemainingChildren, bool HasUnknownRepetition);
 }
