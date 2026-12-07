@@ -699,7 +699,6 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 try
                 {
                     var codec = plan.CompressionCodec;
-                    var slicedFixedPage = false;
                     var decodedPage = await DecodePagePayloadAsync(
                         header,
                         plan,
@@ -725,6 +724,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         _seenDataPage = true;
                         var valueCount = plan.ValueCount;
                         var rowCount = valueCount;
+                        var batchRowStart = 0;
+                        var batchRowCount = valueCount;
                         if (_repeatedDefinition != 0)
                         {
                             _pageRepeatedBinary = RepeatedBinaryPage.Decode(header, decodedMemory, valueCount,
@@ -738,6 +739,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                                 decodedPayload = null;
                             }
                             rowCount = _pageRepeatedBinary.Rows.Length - 1;
+                            batchRowCount = rowCount;
                             if (rowCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
                                 throw PageFormat("Repeated data pages contain more rows than the row group declares.");
                             _entriesSeenInGroup += valueCount;
@@ -748,14 +750,17 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         }
                         else if (plan.PhysicalType == ParquetPhysicalType.ByteArray)
                         {
-                            DecodeBinaryPage(header, decodedMemory.Span, valueCount);
+                            batchRowStart = checked((int)(overlapStart - pageStartInGroup));
+                            batchRowCount = checked((int)(overlapEnd - overlapStart));
+                            DecodeBinaryPage(header, decodedMemory.Span, valueCount, batchRowStart, batchRowCount);
                         }
                         else if (plan.PhysicalType == ParquetPhysicalType.FixedLengthByteArray)
                         {
                             if (slicedPage)
                             {
                                 DecodeSlicedFixedLengthByteArrayPage(decodedMemory.Span, sliceRowCount, _column.SchemaElement.TypeLength ?? 0);
-                                slicedFixedPage = true;
+                                batchRowStart = sliceStartRow;
+                                batchRowCount = sliceRowCount;
                             }
                             else
                             {
@@ -820,12 +825,11 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             }
                         }
 
-                        // A sliced fixed-binary page decodes only its selected rows, so
-                        // downstream batching runs in slice coordinates while the group
-                        // cursor still advances past the whole page.
-                        _pageValueCount = slicedFixedPage ? sliceRowCount : rowCount;
+                        // Binary page slices use selection-relative buffers while
+                        // the group cursor still accounts for the complete page.
+                        _pageValueCount = batchRowCount;
                         _pageValueIndex = 0;
-                        _pageRowOffset = slicedFixedPage ? checked(_rowsSeenInGroup + sliceStartRow) : _rowsSeenInGroup;
+                        _pageRowOffset = checked(_rowsSeenInGroup + batchRowStart);
                         _rowsSeenInGroup = checked(_rowsSeenInGroup + rowCount);
                         _pageOffset = nextPageOffset;
                         _pageOrdinal++;
@@ -1347,7 +1351,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     out allValid);
             }
 
-            void DecodeBinaryPage(ValidatedPageHeader header, ReadOnlySpan<byte> payload, int rowCount)
+            void DecodeBinaryPage(ValidatedPageHeader header, ReadOnlySpan<byte> payload, int rowCount, int selectedStart, int selectedCount)
             {
                 PooledArrayOwner<byte>? validitySection = null;
                 Exception? validityFailure = null;
@@ -1412,39 +1416,30 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     }
 
                     ReadOnlySpan<byte> validityBits = validitySection is null ? ReadOnlySpan<byte>.Empty : validitySection.Memory.Span;
-                    var offsetBytes = checked((rowCount + 1L) * sizeof(int));
+                    var offsetBytes = checked((selectedCount + 1L) * sizeof(int));
                     if (offsetBytes > _file.Options.MaximumScanPooledBytes)
                         throw new ParquetLimitExceededException("A BYTE_ARRAY page's offsets exceed the configured scan-memory limit.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
 
-                    PooledArrayOwner<int>? offsets = PooledArrayOwner<int>.Rent(checked(rowCount + 1), _memoryBudget);
+                    PooledArrayOwner<int>? offsets = PooledArrayOwner<int>.Rent(checked(selectedCount + 1), _memoryBudget);
                     PooledArrayOwner<byte>? data = null;
                     try
                     {
-                        offsets.Memory.Span.Clear();
+                        var outputOffsets = offsets.Memory.Span;
+                        outputOffsets[0] = 0;
                         var inputOffset = physicalOffset;
+                        var selectedEnd = checked(selectedStart + selectedCount);
+                        SkipValues(payload, validityBits, 0, selectedStart, ref inputOffset);
+                        var copyStart = inputOffset;
                         var aggregateLength = 0;
-                        for (var row = 0; row < rowCount; row++)
+                        for (var row = selectedStart; row < selectedEnd; row++)
                         {
                             if ((row & 1023) == 0)
                                 _cancellationToken.ThrowIfCancellationRequested();
-                            if (validitySection is not null && (validityBits[row >> 3] & (1 << (row & 7))) == 0)
-                            {
-                                offsets.Memory.Span[row + 1] = aggregateLength;
-                                continue;
-                            }
-                            if (payload.Length - inputOffset < sizeof(int))
-                                throw PageFormat("A PLAIN BYTE_ARRAY length is truncated.");
-                            var length = BinaryPrimitives.ReadInt32LittleEndian(payload[inputOffset..]);
-                            inputOffset += sizeof(int);
-                            if (length < 0 || length > payload.Length - inputOffset)
-                                throw PageFormat("A PLAIN BYTE_ARRAY length is invalid.");
-                            if (length > _file.Options.MaximumBinaryValueBytes)
-                                throw new ParquetLimitExceededException("A BYTE_ARRAY value exceeds the configured byte limit.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
-
-                            aggregateLength += length;
-                            inputOffset += length;
-                            offsets.Memory.Span[row + 1] = aggregateLength;
+                            if (HasValue(validityBits, row))
+                                aggregateLength += ReadValueLength(payload, ref inputOffset);
+                            outputOffsets[row - selectedStart + 1] = aggregateLength;
                         }
+                        SkipValues(payload, validityBits, selectedEnd, rowCount, ref inputOffset);
                         if (inputOffset != payload.Length)
                             throw PageFormat("A PLAIN BYTE_ARRAY page has trailing physical bytes.");
                         if (offsetBytes + aggregateLength > _file.Options.MaximumScanPooledBytes)
@@ -1453,13 +1448,13 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
 
                         if (aggregateLength != 0)
                             data = PooledArrayOwner<byte>.Rent(aggregateLength, _memoryBudget);
-                        inputOffset = physicalOffset;
+                        inputOffset = copyStart;
                         var outputOffset = 0;
-                        for (var row = 0; row < rowCount; row++)
+                        for (var row = selectedStart; row < selectedEnd; row++)
                         {
                             if ((row & 1023) == 0)
                                 _cancellationToken.ThrowIfCancellationRequested();
-                            if (validitySection is not null && (validityBits[row >> 3] & (1 << (row & 7))) == 0)
+                            if (!HasValue(validityBits, row))
                                 continue;
                             var length = BinaryPrimitives.ReadInt32LittleEndian(payload[inputOffset..]);
                             inputOffset += sizeof(int);
@@ -1470,12 +1465,20 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             inputOffset += length;
                             outputOffset += length;
                         }
+                        if (validitySection is not null && selectedCount != rowCount)
+                        {
+                            _pageValidity.SetFromNullable(ValidityBitmap.CopySlice(validitySection.Memory,
+                                selectedStart, selectedCount, _memoryBudget, _cancellationToken, out _, out _));
+                        }
+                        else
+                        {
+                            _pageValidity.SetFromNullable(validitySection);
+                            validitySection = null;
+                        }
                         _pageBinaryOffsets = offsets;
                         _pageBinaryPayload = data;
-                        _pageValidity.SetFromNullable(validitySection);
                         offsets = null;
                         data = null;
-                        validitySection = null;
                     }
                     catch
                     {
@@ -1492,6 +1495,34 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 try { validitySection?.Dispose(); } catch (Exception exception) when (validityFailure is null) { validityFailure = exception; } catch (Exception) { }
                 if (validityFailure is not null)
                     System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(validityFailure).Throw();
+
+                static bool HasValue(ReadOnlySpan<byte> bits, int row) =>
+                    bits.IsEmpty || (bits[row >> 3] & (1 << (row & 7))) != 0;
+
+                void SkipValues(ReadOnlySpan<byte> data, ReadOnlySpan<byte> bits, int start, int end, ref int offset)
+                {
+                    for (var row = start; row < end; row++)
+                    {
+                        if ((row & 1023) == 0)
+                            _cancellationToken.ThrowIfCancellationRequested();
+                        if (HasValue(bits, row))
+                            ReadValueLength(data, ref offset);
+                    }
+                }
+
+                int ReadValueLength(ReadOnlySpan<byte> data, ref int offset)
+                {
+                    if (data.Length - offset < sizeof(int))
+                        throw PageFormat("A PLAIN BYTE_ARRAY length is truncated.");
+                    var length = BinaryPrimitives.ReadInt32LittleEndian(data[offset..]);
+                    offset += sizeof(int);
+                    if (length < 0 || length > data.Length - offset)
+                        throw PageFormat("A PLAIN BYTE_ARRAY length is invalid.");
+                    if (length > _file.Options.MaximumBinaryValueBytes)
+                        throw new ParquetLimitExceededException("A BYTE_ARRAY value exceeds the configured byte limit.", CurrentPageLocation());
+                    offset += length;
+                    return length;
+                }
             }
 
             void DecodeFixedLengthByteArrayPage(ValidatedPageHeader header, ReadOnlySpan<byte> payload, int rowCount)

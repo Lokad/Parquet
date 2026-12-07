@@ -5,6 +5,59 @@ using System.Reflection;
 
 public sealed class ScanMemoryFeasibilityTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PlainBinaryRangeFitsWithoutCopyingUnselectedValues(bool optional, bool v2)
+    {
+        using var tracker = new PoolTracker();
+        const int rowCount = 64;
+        const int valueLength = 64;
+        var values = Enumerable.Range(1, rowCount).Select(value => Enumerable.Repeat((byte)value, valueLength).ToArray()).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateInt32(new()
+        {
+            PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray,
+            PhysicalValues = values,
+            Repetition = optional ? ParquetRepetition.Optional : ParquetRepetition.Required,
+            Validity = optional ? Enumerable.Range(0, rowCount).Select(row => row != 31).ToArray() : null,
+            PageVersion = v2 ? FixturePageVersion.DataPageV2 : FixturePageVersion.DataPageV1,
+        });
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 1024 }, CancellationToken.None);
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, new ParquetRowRange(31, 2), 2);
+        await using var enumerator = file.ScanAsync(scan).GetAsyncEnumerator();
+        Assert.True(await enumerator.MoveNextAsync());
+        using (var batch = enumerator.Current)
+        {
+            Assert.Equal(31, batch.RowOffset);
+            Assert.Equal(2, batch.RowCount);
+            var column = Assert.IsType<ParquetBinaryColumnBatch>(Assert.Single(batch.Columns));
+            Assert.Equal(!optional, column.Validity.IsValid(0));
+            Assert.True(column.Validity.IsValid(1));
+            Assert.Equal(optional ? [0, 0, valueLength] : [0, valueLength, 2 * valueLength], column.Offsets.ToArray());
+            Assert.Equal(optional ? values[32] : [.. values[31], .. values[32]], column.Payload.ToArray());
+        }
+        Assert.False(await enumerator.MoveNextAsync());
+    }
+
+    [Fact]
+    public async Task PlainBinaryRangeStillValidatesTheRestOfItsPage()
+    {
+        using var tracker = new PoolTracker();
+        var bytes = ParquetFixtureBuilder.CreateInt32(new()
+        {
+            PhysicalTypeCode = (int)ParquetPhysicalType.ByteArray,
+            PhysicalValues = new byte[][] { [1], [2], [3, 4] },
+        });
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumBinaryValueBytes = 1 }, CancellationToken.None);
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, new ParquetRowRange(1, 1), 1);
+        await using var enumerator = file.ScanAsync(scan).GetAsyncEnumerator();
+        var error = await Assert.ThrowsAsync<ParquetLimitExceededException>(async () => await enumerator.MoveNextAsync());
+        Assert.Equal(0, error.PageOrdinal);
+    }
+
     [Fact]
     public async Task PrimitiveProjectionSizesSourceBatchesBeforeReadingColumns()
     {
