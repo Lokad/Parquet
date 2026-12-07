@@ -102,8 +102,10 @@ public sealed class ExhaustiveTeardownTests
         }
     }
 
-    [Fact]
-    public async Task ProjectedDisposalUnregistersScanWhenRetainedOwnerThrows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProjectedTeardownUnregistersScanWhenRetainedOwnerThrows(bool duringPublication)
     {
         // A throwing retained batch owner must not prevent scan unregistration:
         // a replacement scan on the same file still registers and reads.
@@ -114,7 +116,7 @@ public sealed class ExhaustiveTeardownTests
             new() { Name = "b", Pages = [[1, 2], [3, 4, 5, 6]] },
         ]);
         await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes);
-        var scan = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
+        await using var scan = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
         Assert.True(await scan.MoveNextAsync());
         scan.Current.Dispose();
         object? batchesValue = scan.GetType().GetField("_sourceBatches", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(scan);
@@ -124,7 +126,15 @@ public sealed class ExhaustiveTeardownTests
         IDisposable[] owners = Assert.IsAssignableFrom<IDisposable[]>(ownersValue);
         Assert.True(owners.Length > 0);
         owners[0] = new ThrowAfterDispose(owners[0]);
-        await Assert.ThrowsAsync<IOException>(async () => await scan.DisposeAsync());
+        if (duringPublication)
+        {
+            await Assert.ThrowsAsync<IOException>(async () => await scan.MoveNextAsync());
+            Assert.Throws<InvalidOperationException>(() => scan.Current);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<IOException>(async () => await scan.DisposeAsync());
+        }
         await using (var replacement = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator())
         {
             Assert.True(await replacement.MoveNextAsync());

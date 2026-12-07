@@ -163,6 +163,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 throw new InvalidOperationException("Dispose the current Parquet batch before advancing the enumerator.");
             _current = null;
 
+            ParquetBatch? pending = null;
             _file.EnterScanOperation();
             try
             {
@@ -219,7 +220,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 {
                     try
                     {
-                        _current = CreateBatch(
+                        pending = CreateBatch(
                             rowOffset,
                             rowGroupOrdinal,
                             rowOffsetInGroup,
@@ -258,39 +259,34 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                     _sourceBatches[index] = null;
                     _sourceOffsets[index] = 0;
                 }
-                var published = _current ??
-                    throw new InvalidOperationException("A projected batch was not created.");
-                // Pre-publication boundary: a token cancelled while copying must surface
-                // instead of yielding a batch. The built batch is released best-effort so
-                // the cancellation stays the primary error.
-                try
-                {
-                    _cancellationToken.ThrowIfCancellationRequested();
-                }
-                catch
-                {
-                    try { published.Dispose(); } catch (Exception) { }
-                    _current = null;
-                    throw;
-                }
+                _cancellationToken.ThrowIfCancellationRequested();
+                _current = pending ?? throw new InvalidOperationException("A projected batch was not created.");
                 return true;
             }
             catch (OperationCanceledException) when (_file.IsDisposed)
             {
                 // Best-effort termination preserves the primary cancellation for
                 // conversion into a file-disposal error below.
-                try { TerminateAndUnregister(); } catch (Exception) { }
+                RollbackPublication();
                 throw new ObjectDisposedException(nameof(ParquetFile));
             }
             catch
             {
                 // Best-effort termination preserves the primary scan error.
-                try { TerminateAndUnregister(); } catch (Exception) { }
+                RollbackPublication();
                 throw;
             }
             finally
             {
                 _file.ExitScanOperation();
+            }
+
+            void RollbackPublication()
+            {
+                // Pending owns the copies and the staged transfers. Some of
+                // its source batches may still also be tracked by the cursor.
+                try { pending?.Dispose(); } catch (Exception) { }
+                try { TerminateAndUnregister(); } catch (Exception) { }
             }
 
             int FitBinaryPayload(int maximumCount)
