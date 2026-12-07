@@ -152,16 +152,11 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
 {
     private readonly ParquetScanMemoryBudget _budget;
     private readonly object _lock = new();
-    private readonly bool _trimOversizedArrays;
     private T[]? _array;
     private int _retainedBytes;
     private bool _disposed;
 
-    public PooledArrayOwnerCache(ParquetScanMemoryBudget budget, bool trimOversizedArrays)
-    {
-        _budget = budget;
-        _trimOversizedArrays = trimOversizedArrays;
-    }
+    public PooledArrayOwnerCache(ParquetScanMemoryBudget budget) => _budget = budget;
 
     PooledArrayOwner<TRequested> IColumnValueCache.Rent<TRequested>(int length)
     {
@@ -170,7 +165,9 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
         return (PooledArrayOwner<TRequested>)(object)Rent(length);
     }
 
-    public PooledArrayOwner<T> Rent(int length)
+    public PooledArrayOwner<T> Rent(int length) => Rent(length, allowOversized: false);
+
+    public PooledArrayOwner<T> Rent(int length, bool allowOversized)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         var minimumLength = Math.Max(length, 1);
@@ -180,11 +177,10 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var cached = _array;
-            // A typed column may carry this buffer into a projected batch.
-            // Reuse only up to the shared pool's bucket for this request so
-            // a warm cache does not increase the batch's reservation.
+            // A page payload or column buffer can remain live across batches.
+            // Only temporary header probes may reuse a larger bucket.
             if (cached is not null && cached.Length >= minimumLength &&
-                (!_trimOversizedArrays || cached.Length <= BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, minimumLength))))
+                (allowOversized || cached.Length <= BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, minimumLength))))
             {
                 _array = null;
                 var retainedBytes = _retainedBytes;

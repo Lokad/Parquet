@@ -381,7 +381,7 @@ public sealed class ParquetFile : IAsyncDisposable
                 return budget;
 
             budget = new ParquetScanMemoryBudget(Options.MaximumScanPooledBytes) { EvictIdleBuffers = EvictIdleScanBuffers };
-            _pagePayloadCache = new PooledArrayOwnerCache<byte>(budget, trimOversizedArrays: false);
+            _pagePayloadCache = new PooledArrayOwnerCache<byte>(budget);
             _cacheProvider = new ColumnCacheProvider(this);
             _columnValueCaches = new IColumnValueCache?[Metadata.Schema.Columns.Count];
             _scanMemoryBudget = budget;
@@ -420,7 +420,7 @@ public sealed class ParquetFile : IAsyncDisposable
         var existing = caches[column.Ordinal];
         if (existing is null)
         {
-            var created = new PooledArrayOwnerCache<T>(budget, trimOversizedArrays: true);
+            var created = new PooledArrayOwnerCache<T>(budget);
             caches[column.Ordinal] = created;
             return created.Rent(length);
         }

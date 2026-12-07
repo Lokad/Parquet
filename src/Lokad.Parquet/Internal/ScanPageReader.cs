@@ -135,7 +135,7 @@ internal static class ScanPageReader
             int maximum,
             int length)
         {
-            var owner = headerCache.Rent(length);
+            var owner = headerCache.Rent(length, allowOversized: true);
             ValueTask reading;
             try
             {

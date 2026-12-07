@@ -37,6 +37,38 @@ public sealed class CacheEvictionTests
     }
 
     [Fact]
+    public async Task WarmedStreamPageBufferDoesNotBlockSmallerPageProjection()
+    {
+        using var tracker = new PoolTracker();
+        var values = Enumerable.Range(1, 256).ToArray();
+        var smallPages = values.Chunk(16).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateRequiredInt32Columns([
+            new RequiredInt32FixtureColumn { Name = "large", Pages = [values] },
+            new RequiredInt32FixtureColumn { Name = "left", Pages = smallPages },
+            new RequiredInt32FixtureColumn { Name = "right", Pages = smallPages },
+        ]);
+        using var stream = new MemoryStream(bytes, writable: false);
+        await using var file = await ParquetFile.OpenAsync(stream, ParquetSourceOwnership.Caller,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 1280 }, CancellationToken.None);
+        var columns = file.Metadata.Schema.Columns;
+        await foreach (var batch in file.ScanAsync(new([columns[0]], null, null, 32)))
+            batch.Dispose();
+
+        var rows = 0;
+        await foreach (var batch in file.ScanAsync(new([columns[1], columns[2]], null, null, 8)))
+        {
+            using (batch)
+            {
+                Assert.Equal(rows, batch.RowOffset);
+                Assert.All(batch.Columns, column => Assert.Equal(values.AsSpan(rows, batch.RowCount).ToArray(),
+                    Assert.IsType<ParquetPrimitiveColumnBatch<int>>(column).Values.ToArray()));
+                rows += batch.RowCount;
+            }
+        }
+        Assert.Equal(values.Length, rows);
+    }
+
+    [Fact]
     public async Task SecondProjectionSucceedsAfterFirstColumnCacheEvicted()
     {
         using var tracker = new PoolTracker();
