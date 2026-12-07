@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace Lokad.Parquet.Internal;
 
 internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetBatch>
@@ -103,7 +105,8 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 // Leave room for page buffers and copies when column batches
                 // end at different rows. A single value can exceed this target.
                 var targetBinaryBatchBytes = Math.Max(1L, _memoryBudget.MaximumBytes / 2 / ordinals.Length);
-                var services = new ParquetScanEnumerable.ScanCursorServices(file, options, targetBinaryBatchBytes);
+                var targetRows = TargetSourceBatchRows(targetBinaryBatchBytes);
+                var services = new ParquetScanEnumerable.ScanCursorServices(file, targetRows, targetBinaryBatchBytes);
                 for (var index = 0; index < ordinals.Length; index++)
                 {
                     var column = file.Metadata.Schema.Columns[ordinals[index]];
@@ -147,6 +150,35 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
             {
                 _fileDisposed = true;
                 Terminate();
+            }
+
+            int TargetSourceBatchRows(long bytesPerColumn)
+            {
+                var primitiveColumns = 0;
+                var bytesPerRow = 0;
+                foreach (var column in options.Columns)
+                {
+                    var width = column.SchemaElement.PhysicalType switch
+                    {
+                        ParquetPhysicalType.Boolean => sizeof(bool),
+                        ParquetPhysicalType.Int32 or ParquetPhysicalType.Float => sizeof(int),
+                        ParquetPhysicalType.Int64 or ParquetPhysicalType.Double => sizeof(long),
+                        _ => 0,
+                    };
+                    if (width == 0)
+                        continue;
+                    primitiveColumns++;
+                    bytesPerRow += width;
+                }
+
+                if (primitiveColumns == 0)
+                    return options.TargetBatchRowCount;
+                var allowed = Math.Max(1L, bytesPerColumn * primitiveColumns / bytesPerRow);
+                // When reducing the target, keep a shared power-of-two row
+                // count so pool rounding does not consume our headroom.
+                return allowed >= options.TargetBatchRowCount
+                    ? options.TargetBatchRowCount
+                    : 1 << BitOperations.Log2((uint)allowed);
             }
         }
 

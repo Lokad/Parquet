@@ -5,6 +5,33 @@ using System.Reflection;
 
 public sealed class ScanMemoryFeasibilityTests
 {
+    [Fact]
+    public async Task PrimitiveProjectionSizesSourceBatchesBeforeReadingColumns()
+    {
+        using var tracker = new PoolTracker();
+        var left = Enumerable.Range(1, 256).ToArray();
+        var right = Enumerable.Range(-256, 256).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateRequiredInt32Columns([
+            new RequiredInt32FixtureColumn { Name = "left", Pages = [left] },
+            new RequiredInt32FixtureColumn { Name = "right", Pages = [right] },
+        ]);
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 1280 }, CancellationToken.None);
+        var rows = 0;
+        await foreach (var batch in file.ScanAsync(new(file.Metadata.Schema.Columns)))
+        {
+            using (batch)
+            {
+                Assert.Equal(rows, batch.RowOffset);
+                Assert.InRange(batch.RowCount, 1, left.Length - 1);
+                Assert.Equal(left.AsMemory(rows, batch.RowCount).ToArray(), Assert.IsType<ParquetPrimitiveColumnBatch<int>>(batch.Columns[0]).Values.ToArray());
+                Assert.Equal(right.AsMemory(rows, batch.RowCount).ToArray(), Assert.IsType<ParquetPrimitiveColumnBatch<int>>(batch.Columns[1]).Values.ToArray());
+                rows += batch.RowCount;
+            }
+        }
+        Assert.Equal(left.Length, rows);
+    }
+
     [Theory]
     [InlineData(65536)]
     [InlineData(32)]

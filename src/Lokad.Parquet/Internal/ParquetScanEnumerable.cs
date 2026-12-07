@@ -39,7 +39,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         var plan = BuildPlan();
         // Register before evicting idle caches so a rejected overlap leaves them alone.
         var cursor = new ColumnCursor(
-            new ScanCursorServices(_file, _options, _file.Options.MaximumBinaryBatchBytes),
+            new ScanCursorServices(_file, _options.TargetBatchRowCount, _file.Options.MaximumBinaryBatchBytes),
             plan.Column,
             plan.RowGroups,
             _cancellationToken,
@@ -225,7 +225,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             ParquetCompressionCodec? CompressionCodec);
 
         private readonly ParquetFile _file;
-        private readonly ParquetScanOptions _options;
+        private readonly int _targetBatchRowCount;
         private readonly ScanRowGroup[] _rowGroups;
         private readonly ParquetColumn _column;
         private readonly CancellationTokenSource? _userLinkedCancellation;
@@ -287,7 +287,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             }
 
             _file = services.File;
-            _options = services.Options;
+            _targetBatchRowCount = services.TargetBatchRowCount;
             _memoryBudget = services.File.ScanMemoryBudget;
             _targetBinaryBatchBytes = services.TargetBinaryBatchBytes;
             _pagePayloadCache = services.File.PagePayloadCache;
@@ -854,7 +854,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 }
 
                 var available = Math.Min(pageEnd, selectedEnd) - candidate;
-                var count = checked((int)Math.Min(available, _options.TargetBatchRowCount));
+                var count = checked((int)Math.Min(available, _targetBatchRowCount));
                 var sourceIndex = checked((int)(candidate - _pageRowOffset));
                 while (true)
                 {
@@ -2440,7 +2440,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
     private readonly record struct ScanPlan(ParquetColumn Column, ScanRowGroup[] RowGroups);
 
     // Narrowed cursor inputs: the shared scan services travel as one value together with the per-column plan.
-    internal readonly record struct ScanCursorServices(ParquetFile File, ParquetScanOptions Options, long TargetBinaryBatchBytes);
+    internal readonly record struct ScanCursorServices(ParquetFile File, int TargetBatchRowCount, long TargetBinaryBatchBytes);
     internal enum ScanLifetimeOwnership { Enumerator, Coordinator }
     internal readonly record struct ScanRowGroup(ParquetRowGroup RowGroup, long StartInGroup, long Count);
 }
