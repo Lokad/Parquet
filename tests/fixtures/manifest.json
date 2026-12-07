@@ -6,7 +6,7 @@
       "origin": "Original test generator in this repository",
       "license": "MIT",
       "generator": "tests/Lokad.Parquet.Tests/ParquetFixtureBuilder.cs",
-      "generatorSha256": "2710b522f18ac379922def96e5a2f13e5672886df8da2a6d4639aa525e590fcf",
+      "generatorSha256": "75ca22bd5efefa60c15cde4022cc9fdebbba5c66572b8d752ce22ddb0a4c4ac4",
       "generation": "Fixtures are generated in memory by individual tests; no binary input is committed.",
       "committedBinary": false
     },

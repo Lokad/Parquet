@@ -86,6 +86,117 @@ public sealed class ScanMemoryFeasibilityTests
     }
 
     [Theory]
+    [InlineData(false, 0, 256, 1)]
+    [InlineData(true, 0, 256, 1)]
+    [InlineData(false, 49, 154, 47)]
+    [InlineData(true, 49, 154, 47)]
+    public async Task RequiredSnappyProjectionKeepsOnlyCopyHistory(bool opaque, int start, int count, int target)
+    {
+        const int budget = 3500;
+        var left = Enumerable.Range(0, 256).Select(index => 11L + index / 64).ToArray();
+        var right = Enumerable.Range(0, 256).Select(index => 33L + index / 47).ToArray();
+        var bytes = await WriteSnappyColumns(left, right);
+        using var tracker = new PoolTracker();
+        using var stream = new MemoryStream(bytes, writable: false);
+        var readerOptions = new ParquetReaderOptions { MaximumScanPooledBytes = budget };
+        await using var file = opaque
+            ? await ParquetFile.OpenAsync(stream, ParquetSourceOwnership.Caller, readerOptions, CancellationToken.None)
+            : await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes, readerOptions, CancellationToken.None);
+        var next = start;
+        await foreach (var batch in file.ScanAsync(new(file.Metadata.Schema.Columns, null, new(start, count), target)))
+        {
+            using (batch)
+            {
+                Assert.Equal(next, batch.RowOffset);
+                Assert.InRange(batch.RowCount, 1, target);
+                Assert.Equal(left.AsMemory(next, batch.RowCount).ToArray(),
+                    Assert.IsType<ParquetPrimitiveColumnBatch<long>>(batch.Columns[0]).Values.ToArray());
+                Assert.Equal(right.AsMemory(next, batch.RowCount).ToArray(),
+                    Assert.IsType<ParquetPrimitiveColumnBatch<long>>(batch.Columns[1]).Values.ToArray());
+                next += batch.RowCount;
+            }
+        }
+        Assert.Equal(start + count, next);
+        Assert.InRange(tracker.PeakOutstandingBytes, 1, budget);
+    }
+
+    [Fact]
+    public async Task RequiredSnappyV2ProjectionFitsAcrossDifferentPageBoundaries()
+    {
+        static RequiredInt32FixtureColumn Column(string name, int[][] pages) => new()
+        {
+            Name = name,
+            Pages = pages,
+            Codec = ParquetCompressionCodec.Snappy,
+            PageVersion = FixturePageVersion.DataPageV2,
+        };
+
+        using var tracker = new PoolTracker();
+        var left = Enumerable.Range(0, 512).Select(index => index / 60).ToArray();
+        var right = Enumerable.Range(0, 512).Select(index => -index / 41).ToArray();
+        var bytes = ParquetFixtureBuilder.CreateRequiredInt32Columns([
+            Column("left", [left]),
+            Column("right", [right[..256], right[256..]]),
+        ]);
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 1500 }, CancellationToken.None);
+        var next = 119;
+        await foreach (var batch in file.ScanAsync(new(file.Metadata.Schema.Columns, null, new(119, 300), 61)))
+        {
+            using (batch)
+            {
+                Assert.Equal(next, batch.RowOffset);
+                Assert.Equal(left.AsMemory(next, batch.RowCount).ToArray(),
+                    Assert.IsType<ParquetPrimitiveColumnBatch<int>>(batch.Columns[0]).Values.ToArray());
+                Assert.Equal(right.AsMemory(next, batch.RowCount).ToArray(),
+                    Assert.IsType<ParquetPrimitiveColumnBatch<int>>(batch.Columns[1]).Values.ToArray());
+                next += batch.RowCount;
+            }
+        }
+        Assert.Equal(419, next);
+        Assert.InRange(tracker.PeakOutstandingBytes, 1, 1500);
+    }
+
+    [Fact]
+    public async Task RequiredSnappyProjectionValidatesCopiesPastTheSelectedRow()
+    {
+        using var tracker = new PoolTracker();
+        var bytes = await WriteSnappyColumns(new long[256], new long[256]);
+        long chunkEnd;
+        await using (var original = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes))
+        {
+            var chunk = original.Metadata.RowGroups[0].Columns[1];
+            chunkEnd = chunk.DataPageOffset + chunk.TotalCompressedSize;
+        }
+        // The final copy refers back to the bytes just before it. Increase
+        // its distance past the bytes the page can have produced.
+        bytes[checked((int)chunkEnd - 1)] = byte.MaxValue;
+
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 3500 }, CancellationToken.None);
+        await using var scan = file.ScanAsync(new(file.Metadata.Schema.Columns, null, new(0, 1), 1)).GetAsyncEnumerator();
+        var exception = await Assert.ThrowsAsync<ParquetFormatException>(async () => await scan.MoveNextAsync());
+        Assert.Contains("Snappy copy", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(1, exception.ColumnOrdinal);
+        Assert.Equal(0, exception.PageOrdinal);
+    }
+
+    private static async Task<byte[]> WriteSnappyColumns(long[] left, long[] right)
+    {
+        using var output = new MemoryStream();
+        using var writer = await ParquetWriter.CreateAsync(output, [
+            new("left", ParquetPhysicalType.Int64), new("right", ParquetPhysicalType.Int64),
+        ]);
+        writer.BeginRowGroup(left.Length);
+        await writer.WriteInt64Async(left);
+        await writer.CompleteColumnAsync();
+        await writer.WriteInt64Async(right);
+        await writer.CompleteColumnAsync();
+        await writer.CompleteAsync();
+        return output.ToArray();
+    }
+
+    [Theory]
     [InlineData(65536)]
     [InlineData(32)]
     public async Task WideBinaryDictionaryProjectionFitsSharedBudget(int targetBatchRows)

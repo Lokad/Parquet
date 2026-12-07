@@ -259,6 +259,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private long _batchPageOffset;
         // Fixed-width raw payload lease: an owned pool buffer or borrowed immutable memory. Kind distinguishes empty borrowed from none.
         private PagePayloadLease _pagePayloadLease;
+        private SnappyBlockDecoder.Window? _pageSnappy;
         private PooledValueLease _pageValues;
         // Explicit validity: None means no page loaded, AllValid means implicitly all-valid, Explicit holds the bitmap.
         private PageValidityState _pageValidity;
@@ -364,7 +365,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 _cancellationToken.ThrowIfCancellationRequested();
                 while (true)
                 {
-                    if ((_pagePayloadLease.HasPayload || _pageValues.HasValues ||
+                    if ((_pagePayloadLease.HasPayload || _pageSnappy is not null || _pageValues.HasValues ||
                         _pageBinaryOffsets is not null || _pageDictionaryIndices is not null ||
                         _pageFixedPayload is not null || _pageRepeatedBinary is not null) &&
                         TryCreateBatchFromPage(out var batch))
@@ -724,6 +725,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         sliceByteWidth).ConfigureAwait(false);
                     compressedPayload = decodedPage.Compressed;
                     decodedPayload = decodedPage.DecodedOwned;
+                    _pageSnappy = decodedPage.Snappy;
                     ReadOnlyMemory<byte> decodedMemory = decodedPage.Decoded;
                     var slicedPage = decodedPage.SlicedPage;
                     if (slicedPage)
@@ -758,6 +760,10 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             if (rowCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
                                 throw PageFormat("Repeated data pages contain more rows than the row group declares.");
                             _entriesSeenInGroup += valueCount;
+                        }
+                        else if (_pageSnappy is not null)
+                        {
+                            _pageValidity.SetAllValid();
                         }
                         else if (plan.DictionaryEncoded)
                         {
@@ -1021,16 +1027,38 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     {
                         if (decoder is null || byteWidth <= 0)
                             throw new InvalidOperationException("The decoded page representation does not match its physical type.");
-                        var input = _pagePayloadLease.Span;
-                        if (!_pagePayloadLease.HasPayload || input.IsEmpty)
-                            throw new InvalidOperationException("A decoded fixed-width page has no payload.");
-                        decoder(
-                            input.Slice(checked((sourceIndex - _pagePayloadSliceRows) * byteWidth), checked(count * byteWidth)),
-                            output,
-                            _cancellationToken);
-                        if (sourceIndex == 0 && count == _pageValueCount)
+                        var byteCount = checked(count * byteWidth);
+                        if (_pageSnappy is { } snappy)
                         {
-                            _pagePayloadLease.Dispose();
+                            // The output rent above is the only allocation that can
+                            // trigger a smaller retry, before the window advances.
+                            Span<byte> scratch = stackalloc byte[256];
+                            var decoded = 0;
+                            while (decoded < count)
+                            {
+                                var chunk = Math.Min(count - decoded, scratch.Length / byteWidth);
+                                var input = scratch[..(chunk * byteWidth)];
+                                snappy.Read(checked((sourceIndex + decoded) * byteWidth), input, _cancellationToken);
+                                decoder(input, output.Slice(decoded, chunk), _cancellationToken);
+                                decoded += chunk;
+                            }
+                            if (sourceIndex + count == _pageValueCount || candidate + count == _plan.StartInGroup + _plan.Count)
+                            {
+                                _pageSnappy = null;
+                                snappy.Dispose();
+                            }
+                        }
+                        else
+                        {
+                            var input = _pagePayloadLease.Span;
+                            if (!_pagePayloadLease.HasPayload || input.IsEmpty)
+                                throw new InvalidOperationException("A decoded fixed-width page has no payload.");
+                            decoder(
+                                input.Slice(checked((sourceIndex - _pagePayloadSliceRows) * byteWidth), byteCount),
+                                output,
+                                _cancellationToken);
+                            if (sourceIndex == 0 && count == _pageValueCount)
+                                _pagePayloadLease.Dispose();
                         }
                         validityBits = ReadOnlyMemory<byte>.Empty;
                         allValid = true;
@@ -2222,6 +2250,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             try { _pagePayloadLease.Dispose(); } catch (Exception exception) when (failure is null) { failure = exception; } catch (Exception) { }
             try { _pageValues.Dispose(); } catch (Exception exception) when (failure is null) { failure = exception; } catch (Exception) { }
             try { _pageValidity.Dispose(); } catch (Exception exception) when (failure is null) { failure = exception; } catch (Exception) { }
+            OwnerDisposal.Dispose(_pageSnappy, ref failure);
+            _pageSnappy = null;
             OwnerDisposal.Dispose(_pageBinaryOffsets, ref failure);
             _pageBinaryOffsets = null;
             OwnerDisposal.Dispose(_pageBinaryPayload, ref failure);
@@ -2268,7 +2298,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             ReadOnlyMemory<byte> Decoded,
             PooledArrayOwner<byte>? Compressed,
             PooledArrayOwner<byte>? DecodedOwned,
-            bool SlicedPage);
+            bool SlicedPage,
+            SnappyBlockDecoder.Window? Snappy);
 
         private async ValueTask<DecodedPagePayload> DecodePagePayloadAsync(
             ValidatedPageHeader header,
@@ -2334,6 +2365,12 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 if (!slicedPage && header.Crc is int expected && ScanPageReader.ComputeCrc32(compressedMemory.Span, _cancellationToken) != unchecked((uint)expected))
                     throw new ParquetFormatException(
                         "A page CRC does not match its serialized payload.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
+
+                if (TryKeepSnappyPage(header, plan, compressedMemory, compressedPayload) is { } snappy)
+                {
+                    compressedPayload = null;
+                    return new DecodedPagePayload(default, null, null, false, snappy);
+                }
 
                 var codec = plan.CompressionCodec;
                 ReadOnlyMemory<byte> decodedMemory;
@@ -2414,7 +2451,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             throw new ParquetUnsupportedFeatureException("The page compression codec is unsupported.", ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal));
 
                     }
-                var result = new DecodedPagePayload(decodedMemory, compressedPayload, decodedPayload, slicedPage);
+                var result = new DecodedPagePayload(decodedMemory, compressedPayload, decodedPayload, slicedPage, null);
                 compressedPayload = null;
                 decodedPayload = null;
                 return result;
@@ -2429,6 +2466,47 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
             if (decodeFailure is not null)
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(decodeFailure).Throw();
             throw new System.Diagnostics.UnreachableException();
+
+            SnappyBlockDecoder.Window? TryKeepSnappyPage(
+                ValidatedPageHeader page,
+                CheckedPagePlan pagePlan,
+                ReadOnlyMemory<byte> serialized,
+                PooledArrayOwner<byte>? serializedOwner)
+            {
+                if (_lifetimeOwnership != ScanLifetimeOwnership.Coordinator ||
+                    pagePlan.CompressionCodec != ParquetCompressionCodec.Snappy ||
+                    PooledArrayOwner<byte>.GetRentalLength(page.UncompressedSize) <= _targetBinaryBatchBytes ||
+                    pagePlan.Repetition != ParquetRepetition.Required ||
+                    pagePlan.EncodingCode != (int)ParquetEncoding.Plain ||
+                    pagePlan.PageType == ValidatedPageType.Dictionary ||
+                    (pagePlan.PageType == ValidatedPageType.DataV2 && !page.DataV2.IsCompressed))
+                    return null;
+
+                var width = pagePlan.PhysicalType switch
+                {
+                    ParquetPhysicalType.Int32 or ParquetPhysicalType.Float => sizeof(int),
+                    ParquetPhysicalType.Int64 or ParquetPhysicalType.Double => sizeof(long),
+                    _ => 0,
+                };
+                if (width == 0)
+                    return null;
+
+                var location = ParquetErrorLocation.AtPage(_pageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal);
+                var decodedLength = PlainDecoder.GetPlainByteCount(pagePlan.PhysicalType, pagePlan.ValueCount, location);
+                if (decodedLength != page.UncompressedSize)
+                    throw new ParquetFormatException("A PLAIN fixed-width page payload length does not match its value count.", location);
+                var selectedEnd = checked((int)Math.Min(pagePlan.ValueCount, _plan.StartInGroup + _plan.Count - _rowsSeenInGroup) * width);
+                if (serializedOwner is not null && serializedOwner.Array.Length >= PooledArrayOwner<byte>.GetRentalLength(decodedLength))
+                    return null;
+                try
+                {
+                    return SnappyBlockDecoder.TryCreateWindow(serialized, serializedOwner, decodedLength, selectedEnd, _memoryBudget, _cancellationToken);
+                }
+                catch (ParquetFormatException exception)
+                {
+                    throw new ParquetFormatException(exception.Message, exception, location);
+                }
+            }
         }
 
         // Validates the V2 level section and reports whether the value section is

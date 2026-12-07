@@ -108,6 +108,8 @@ internal sealed class RequiredInt32FixtureColumn
 {
     public required string Name { get; init; }
     public required int[][] Pages { get; init; }
+    public FixturePageVersion PageVersion { get; init; }
+    public ParquetCompressionCodec Codec { get; init; } = ParquetCompressionCodec.Uncompressed;
     public int? ConvertedType { get; init; }
     public int? LogicalTypeDiscriminator { get; init; }
 }
@@ -341,10 +343,12 @@ internal static class ParquetFixtureBuilder
             throw new ArgumentException("Every generated column needs pages with the same aggregate row count.", nameof(columns));
 
         var chunks = new byte[columns.Length][];
+        var uncompressedSizes = new long[columns.Length];
         for (var columnIndex = 0; columnIndex < columns.Length; columnIndex++)
         {
             using var chunk = new MemoryStream();
-            foreach (var values in columns[columnIndex].Pages)
+            var column = columns[columnIndex];
+            foreach (var values in column.Pages)
             {
                 var page = CreateInt32Page(
                     values,
@@ -352,7 +356,7 @@ internal static class ParquetFixtureBuilder
                     null,
                     ParquetRepetition.Required,
                     null,
-                    FixturePageVersion.DataPageV1,
+                    column.PageVersion,
                     null,
                     null,
                     FixtureDictionaryMode.BeforeDataPage,
@@ -360,11 +364,12 @@ internal static class ParquetFixtureBuilder
                     false,
                     null,
                     false,
-                    false,
-                    ParquetCompressionCodec.Uncompressed,
+                    column.Codec == ParquetCompressionCodec.Snappy,
+                    column.Codec,
                     FixtureCrcMode.Valid,
                     null);
                 chunk.Write(page.Bytes);
+                uncompressedSizes[columnIndex] += page.UncompressedLength;
             }
             chunks[columnIndex] = chunk.ToArray();
         }
@@ -419,9 +424,9 @@ internal static class ParquetFixtureBuilder
                         footer.Int32Field(ref metadata, 1, (int)ParquetPhysicalType.Int32);
                         footer.Int32ListField(ref metadata, 2, [(int)ParquetEncoding.Plain]);
                         footer.StringListField(ref metadata, 3, [columns[columnIndex].Name]);
-                        footer.Int32Field(ref metadata, 4, (int)ParquetCompressionCodec.Uncompressed);
+                        footer.Int32Field(ref metadata, 4, (int)columns[columnIndex].Codec);
                         footer.Int64Field(ref metadata, 5, rowCount);
-                        footer.Int64Field(ref metadata, 6, chunks[columnIndex].Length);
+                        footer.Int64Field(ref metadata, 6, uncompressedSizes[columnIndex]);
                         footer.Int64Field(ref metadata, 7, chunks[columnIndex].Length);
                         footer.Int64Field(ref metadata, 9, chunkOffsets[columnIndex]);
                         footer.Stop();
@@ -429,7 +434,7 @@ internal static class ParquetFixtureBuilder
                     footer.Stop();
                 }
             });
-            footer.Int64Field(ref rowGroup, 2, chunks.Sum(static chunk => (long)chunk.Length));
+            footer.Int64Field(ref rowGroup, 2, uncompressedSizes.Sum());
             footer.Int64Field(ref rowGroup, 3, rowCount);
             footer.Int64Field(ref rowGroup, 6, chunks.Sum(static chunk => (long)chunk.Length));
             footer.Stop();

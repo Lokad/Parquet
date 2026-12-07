@@ -780,6 +780,11 @@ public metadata view should be retained.
 
 - Footer parsing is linear in the bounded footer size.
 - Page decoding is linear in compressed input plus produced values.
+  For projected PLAIN Snappy pages of required INT32, INT64, FLOAT or DOUBLE
+  values, the reader can retain the encoded block and the history referenced by
+  the selected rows. It validates the full block before returning any values and
+  advances the decoder across batches when this uses less pooled storage than
+  full-page decoding.
 - Name lookup may be indexed once but MUST preserve duplicate-name detection.
 - Dictionary lookup is constant-time per value after dictionary decode.
 - No supported decoder may exhibit quadratic behavior on adversarial input.

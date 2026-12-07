@@ -326,6 +326,10 @@ public sealed class SafetyPolicyTests
                 "RLE/bit-packed hybrid index decoder behind the dictionary expansion boundary",
             ["Lokad.Parquet.Internal.ParquetArrayPool.Rent"] =
                 "shared pooled array rent behind the reservation boundary",
+            ["Lokad.Parquet.Internal.SnappyBlockDecoder.TryCreateWindow"] =
+                "validate and size Snappy history before the scan cursor takes ownership",
+            ["Lokad.Parquet.Internal.SnappyBlockDecoder+Window.Read"] =
+                "advance the window when the scan cursor materializes its next batch",
             ["Lokad.Parquet.Internal.ParquetScanMemoryBudget.Reserve"] =
                 "pooled byte reservation behind the reservation boundary",
             ["Lokad.Parquet.Internal.ParquetScanEnumerable+ColumnCursor.DecodePagePayloadAsync"] =
