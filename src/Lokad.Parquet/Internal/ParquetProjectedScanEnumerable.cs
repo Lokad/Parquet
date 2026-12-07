@@ -300,8 +300,7 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                 {
                     var source = _sourceBatches[index] ??
                         throw new InvalidOperationException("An aligned source batch is missing.");
-                    if (source.Column is ParquetBinaryColumnBatch ||
-                        source.Column is ParquetFixedLengthByteArrayColumnBatch)
+                    if (source.Column is ParquetBinaryColumnBatch or ParquetFixedLengthByteArrayColumnBatch or ParquetRepeatedBinaryColumnBatch)
                     {
                         hasBinary = true;
                         break;
@@ -325,11 +324,18 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                             payloadBytes += checked((long)middle * fixedBytes.TypeWidth);
                             continue;
                         }
-                        if (source.Column is not ParquetBinaryColumnBatch binary)
-                            continue;
-                        var offsets = binary.Offsets.Span;
                         var start = _sourceOffsets[index];
-                        payloadBytes += offsets[start + middle] - offsets[start];
+                        if (source.Column is ParquetRepeatedBinaryColumnBatch repeated)
+                        {
+                            var rows = repeated.RowOffsets.Span;
+                            var values = repeated.ValueOffsets.Span;
+                            payloadBytes += values[rows[start + middle]] - values[rows[start]];
+                        }
+                        else if (source.Column is ParquetBinaryColumnBatch binary)
+                        {
+                            var offsets = binary.Offsets.Span;
+                            payloadBytes += offsets[start + middle] - offsets[start];
+                        }
                     }
                     if (payloadBytes <= _file.Options.MaximumBinaryBatchBytes)
                         low = middle;

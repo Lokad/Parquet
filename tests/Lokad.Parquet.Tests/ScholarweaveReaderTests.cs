@@ -7,6 +7,31 @@ namespace Lokad.Parquet.Tests;
 
 public sealed class ScholarweaveReaderTests
 {
+    [Theory]
+    [InlineData(3, false)]
+    [InlineData(4, true)]
+    public async Task RepeatedProjectionObeysAggregateBinaryBatchLimit(int maximumBytes, bool fits)
+    {
+        using var tracker = new PoolTracker();
+        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: false, ["left", "right"]);
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)fixture,
+            new ParquetReaderOptions { MaximumBinaryBatchBytes = maximumBytes }, CancellationToken.None);
+        await using var scan = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
+        if (!fits)
+        {
+            await Assert.ThrowsAsync<ParquetLimitExceededException>(async () => await scan.MoveNextAsync());
+            return;
+        }
+
+        Assert.True(await scan.MoveNextAsync());
+        using (var batch = scan.Current)
+        {
+            Assert.Equal(5, batch.RowCount);
+            Assert.Equal(maximumBytes, batch.Columns.Sum(column => Assert.IsType<ParquetRepeatedBinaryColumnBatch>(column).Payload.Length));
+        }
+        Assert.False(await scan.MoveNextAsync());
+    }
+
     [Fact]
     public async Task LargerInlineStatisticsHeaderLimitIsOptInAndBounded()
     {
@@ -158,7 +183,10 @@ public sealed class ScholarweaveReaderTests
     }
 #endif
 
-    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing)
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing) =>
+        RepeatedFixture(v2, malformed, zstandard, trailing, ["versions"]);
+
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns)
     {
         byte[] repetitions = [2, 0, 2, 1, 8, 0];
         byte[] definitions = [2, malformed ? (byte)0 : (byte)4, 2, 3, 2, 0, 2, 1, 2, 2, 2, 4];
@@ -211,38 +239,44 @@ public sealed class ScholarweaveReaderTests
         var footer = new CompactTestWriter();
         field = 0;
         footer.Int32Field(ref field, 1, 2);
-        footer.ListField(ref field, 2, CompactTestType.Struct, 5, () =>
+        footer.ListField(ref field, 2, CompactTestType.Struct, 1 + 4 * columns.Length, () =>
         {
-            Element("schema", null, 1);
-            Element("versions", ParquetRepetition.Optional, 1);
-            Element("list", ParquetRepetition.Repeated, 1);
-            Element("item", ParquetRepetition.Optional, 1);
-            Element("version", ParquetRepetition.Optional, null);
+            Element("schema", null, columns.Length);
+            foreach (var column in columns)
+            {
+                Element(column, ParquetRepetition.Optional, 1);
+                Element("list", ParquetRepetition.Repeated, 1);
+                Element("item", ParquetRepetition.Optional, 1);
+                Element("version", ParquetRepetition.Optional, null);
+            }
         });
         footer.Int64Field(ref field, 3, 5 * copies);
         footer.ListField(ref field, 4, CompactTestType.Struct, 1, () =>
         {
             short group = 0;
-            footer.ListField(ref group, 1, CompactTestType.Struct, 1, () =>
+            footer.ListField(ref group, 1, CompactTestType.Struct, columns.Length, () =>
             {
-                short chunk = 0;
-                footer.Int64Field(ref chunk, 2, 0);
-                footer.StructField(ref chunk, 3, () =>
+                for (var index = 0; index < columns.Length; index++)
                 {
-                    short metadata = 0;
-                    footer.Int32Field(ref metadata, 1, (int)ParquetPhysicalType.ByteArray);
-                    footer.Int32ListField(ref metadata, 2, [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLength]);
-                    footer.StringListField(ref metadata, 3, ["versions", "list", "item", "version"]);
-                    footer.Int32Field(ref metadata, 4, zstandard ? (int)ParquetCompressionCodec.Zstandard : 0);
-                    footer.Int64Field(ref metadata, 5, 6 * copies);
-                    footer.Int64Field(ref metadata, 6, (header.Length + raw.Length) * copies);
-                    footer.Int64Field(ref metadata, 7, (header.Length + stored.Length) * copies);
-                    footer.Int64Field(ref metadata, 9, 4);
+                    short chunk = 0;
+                    footer.Int64Field(ref chunk, 2, 0);
+                    footer.StructField(ref chunk, 3, () =>
+                    {
+                        short metadata = 0;
+                        footer.Int32Field(ref metadata, 1, (int)ParquetPhysicalType.ByteArray);
+                        footer.Int32ListField(ref metadata, 2, [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLength]);
+                        footer.StringListField(ref metadata, 3, [columns[index], "list", "item", "version"]);
+                        footer.Int32Field(ref metadata, 4, zstandard ? (int)ParquetCompressionCodec.Zstandard : 0);
+                        footer.Int64Field(ref metadata, 5, 6 * copies);
+                        footer.Int64Field(ref metadata, 6, (header.Length + raw.Length) * copies);
+                        footer.Int64Field(ref metadata, 7, (header.Length + stored.Length) * copies);
+                        footer.Int64Field(ref metadata, 9, 4L + index * (header.Length + stored.Length) * copies);
+                        footer.Stop();
+                    });
                     footer.Stop();
-                });
-                footer.Stop();
+                }
             });
-            footer.Int64Field(ref group, 2, (header.Length + raw.Length) * copies);
+            footer.Int64Field(ref group, 2, (header.Length + raw.Length) * copies * columns.Length);
             footer.Int64Field(ref group, 3, 5 * copies);
             footer.Stop();
         });
@@ -250,8 +284,17 @@ public sealed class ScholarweaveReaderTests
         var metadataBytes = footer.ToArray();
         var tail = new byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(tail, metadataBytes.Length);
-        byte[] following = copies == 2 ? [.. header, .. stored] : [];
-        return [.. "PAR1"u8, .. header, .. stored, .. following, .. metadataBytes, .. tail, .. "PAR1"u8];
+        using var file = new MemoryStream();
+        file.Write("PAR1"u8);
+        for (var pageIndex = 0; pageIndex < columns.Length * copies; pageIndex++)
+        {
+            file.Write(header);
+            file.Write(stored);
+        }
+        file.Write(metadataBytes);
+        file.Write(tail);
+        file.Write("PAR1"u8);
+        return file.ToArray();
 
         void Element(string name, ParquetRepetition? repetition, int? children)
         {
