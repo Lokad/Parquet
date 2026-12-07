@@ -242,6 +242,27 @@ public sealed class ScholarweaveReaderTests
         Assert.Equal(0, error.PageOrdinal);
         Assert.Contains("Zstandard", error.Message);
     }
+    [Fact]
+    public async Task ZstandardPageDecodesAcrossOutputChunks()
+    {
+        const int blocks = 8192;
+        using var tracker = new PoolTracker();
+        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: true, trailing: false,
+            ["values"], null, blocks);
+        await using var file = await ParquetFile.OpenAsync(fixture);
+
+        await using var scan = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
+        Assert.True(await scan.MoveNextAsync());
+        using (var batch = scan.Current)
+        {
+            var values = Assert.IsType<ParquetRepeatedBinaryColumnBatch>(Assert.Single(batch.Columns));
+            Assert.Equal(5 * blocks, values.RowCount);
+            Assert.Equal(2 * blocks, values.Payload.Length);
+            for (var index = 0; index < values.Payload.Length; index += 2)
+                Assert.True(values.Payload.Span.Slice(index, 2).SequenceEqual("v1"u8));
+        }
+        Assert.False(await scan.MoveNextAsync());
+    }
 #else
     [Fact]
     public async Task ZstandardRequiresNet11BeforeReadingPageData()

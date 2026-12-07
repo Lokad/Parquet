@@ -29,10 +29,32 @@ internal static class PageCompression
         // Bound the runtime decoder's history independently of the untrusted frame header.
         var maximumWindowLog = 1 + BitOperations.Log2((uint)Math.Max(1023, maximumPageBytes - 1));
         using var decoder = new ZstandardDecoder(maximumWindowLog);
-        var status = decoder.Decompress(source, destination, out var consumed, out var written);
-        cancellationToken.ThrowIfCancellationRequested();
-        if (status != OperationStatus.Done || consumed != source.Length || written != destination.Length)
-            throw new ParquetFormatException("A Zstandard page does not contain one complete frame of the declared size.", location);
+        const int ChunkBytes = 64 * 1024;
+        // The decoder requires a nonempty output span even when only a frame
+        // trailer remains. A byte here would exceed the declared output size.
+        Span<byte> extraOutput = stackalloc byte[1];
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var input = source[..Math.Min(source.Length, ChunkBytes)];
+            var output = destination.IsEmpty ? extraOutput : destination[..Math.Min(destination.Length, ChunkBytes)];
+            var status = decoder.Decompress(input, output, out var consumed, out var written);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (written > destination.Length || status == OperationStatus.InvalidData)
+                break;
+            source = source[consumed..];
+            destination = destination[written..];
+            if (status == OperationStatus.Done)
+            {
+                if (source.IsEmpty && destination.IsEmpty)
+                    return;
+                break;
+            }
+            if (consumed == 0 && written == 0)
+                break;
+        }
+        throw new ParquetFormatException("A Zstandard page does not contain one complete frame of the declared size.", location);
 #else
         throw new ParquetUnsupportedFeatureException("The page compression codec is unsupported on this target framework.", location);
 #endif
