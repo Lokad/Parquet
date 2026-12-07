@@ -1,3 +1,5 @@
+using System.Numerics;
+
 namespace Lokad.Parquet.Internal;
 
 internal sealed class PooledArrayOwner<T> : IDisposable
@@ -178,10 +180,11 @@ internal sealed class PooledArrayOwnerCache<T> : IColumnValueCache
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             var cached = _array;
-            // Typed column requests can shrink sharply between row groups or
-            // scans. Keep normal bucket reuse while dropping outliers.
+            // A typed column may carry this buffer into a projected batch.
+            // Reuse only up to the shared pool's bucket for this request so
+            // a warm cache does not increase the batch's reservation.
             if (cached is not null && cached.Length >= minimumLength &&
-                (!_trimOversizedArrays || cached.Length <= Math.Max(16L, 4L * minimumLength)))
+                (!_trimOversizedArrays || cached.Length <= BitOperations.RoundUpToPowerOf2((uint)Math.Max(16, minimumLength))))
             {
                 _array = null;
                 var retainedBytes = _retainedBytes;

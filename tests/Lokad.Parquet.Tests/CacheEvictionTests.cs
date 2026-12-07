@@ -4,17 +4,19 @@ using System.Reflection;
 
 public sealed class CacheEvictionTests
 {
-    [Fact]
-    public async Task WarmedWideColumnBufferDoesNotBlockNarrowProjection()
+    [Theory]
+    [InlineData(128, 1, 768)]
+    [InlineData(256, 72, 1280)]
+    public async Task WarmedWideColumnBufferDoesNotBlockNarrowProjection(int totalRows, int selectedRows, int budget)
     {
         using var tracker = new PoolTracker();
-        var values = Enumerable.Range(1, 128).ToArray();
+        var values = Enumerable.Range(1, totalRows).ToArray();
         var bytes = ParquetFixtureBuilder.CreateRequiredInt32Columns([
             new RequiredInt32FixtureColumn { Name = "a", Pages = [values] },
             new RequiredInt32FixtureColumn { Name = "b", Pages = [values] },
         ]);
         await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)bytes,
-            new ParquetReaderOptions { MaximumScanPooledBytes = 768 }, CancellationToken.None);
+            new ParquetReaderOptions { MaximumScanPooledBytes = budget }, CancellationToken.None);
         var columns = file.Metadata.Schema.Columns;
         await foreach (var batch in file.ScanAsync(new([columns[0]])))
         {
@@ -22,14 +24,14 @@ public sealed class CacheEvictionTests
                 Assert.Equal(values.Length, batch.RowCount);
         }
 
-        var scan = new ParquetScanOptions(columns, null, new ParquetRowRange(0, 1), 1);
+        var scan = new ParquetScanOptions(columns, null, new ParquetRowRange(0, selectedRows), selectedRows);
         await using var enumerator = file.ScanAsync(scan).GetAsyncEnumerator();
         Assert.True(await enumerator.MoveNextAsync());
         using (var batch = enumerator.Current)
         {
-            Assert.Equal(1, batch.RowCount);
+            Assert.Equal(selectedRows, batch.RowCount);
             Assert.Equal(2, batch.Columns.Count);
-            Assert.All(batch.Columns, column => Assert.Equal(1, Assert.IsType<ParquetPrimitiveColumnBatch<int>>(column).Values.Span[0]));
+            Assert.All(batch.Columns, column => Assert.Equal(values[..selectedRows], Assert.IsType<ParquetPrimitiveColumnBatch<int>>(column).Values.ToArray()));
         }
         Assert.False(await enumerator.MoveNextAsync());
     }
