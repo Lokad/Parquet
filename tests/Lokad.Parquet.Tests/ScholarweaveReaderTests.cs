@@ -13,7 +13,7 @@ public sealed class ScholarweaveReaderTests
     public async Task RepeatedProjectionObeysAggregateBinaryBatchLimit(int maximumBytes, bool fits)
     {
         using var tracker = new PoolTracker();
-        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: false, ["left", "right"]);
+        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: false, ["left", "right"], null);
         await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)fixture,
             new ParquetReaderOptions { MaximumBinaryBatchBytes = maximumBytes }, CancellationToken.None);
         await using var scan = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
@@ -30,6 +30,51 @@ public sealed class ScholarweaveReaderTests
             Assert.Equal(maximumBytes, batch.Columns.Sum(column => Assert.IsType<ParquetRepeatedBinaryColumnBatch>(column).Payload.Length));
         }
         Assert.False(await scan.MoveNextAsync());
+    }
+
+    [Theory]
+    [InlineData(65536)]
+    [InlineData(5)]
+    public async Task RepeatedDictionaryMaterializesOnlyTheBatch(int targetRows)
+    {
+        using var tracker = new PoolTracker();
+        var value = new byte[512];
+        value[^1] = 1;
+        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: false, ["values"], value);
+        await using var file = await ParquetFile.OpenAsync((ReadOnlyMemory<byte>)fixture,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 8192 }, CancellationToken.None);
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, null, targetRows);
+        var rows = 0;
+        await foreach (var batch in file.ScanAsync(scan))
+        {
+            using (batch)
+            {
+                Assert.Equal(rows, batch.RowOffset);
+                Assert.InRange(batch.RowCount, 1, targetRows);
+                var column = Assert.IsType<ParquetRepeatedBinaryColumnBatch>(Assert.Single(batch.Columns));
+                for (var row = 0; row < batch.RowCount; row++)
+                {
+                    var start = column.ValueOffsets.Span[column.RowOffsets.Span[row]];
+                    var end = column.ValueOffsets.Span[column.RowOffsets.Span[row + 1]];
+                    var expected = (rows + row) % 5 is 0 or 4 ? value.AsSpan() : ReadOnlySpan<byte>.Empty;
+                    Assert.True(column.Payload.Span[start..end].SequenceEqual(expected));
+                }
+                rows += batch.RowCount;
+            }
+        }
+        Assert.Equal(80, rows);
+    }
+
+    [Fact]
+    public async Task RepeatedDictionaryRejectsAnInvalidIndexBeforeYielding()
+    {
+        using var tracker = new PoolTracker();
+        var fixture = RepeatedFixture(v2: true, malformed: true, zstandard: false, trailing: false, ["values"], [42]);
+        await using var file = await ParquetFile.OpenAsync(fixture);
+        await using var scan = file.ScanAsync(new(file.Metadata.Schema.Columns)).GetAsyncEnumerator();
+        var error = await Assert.ThrowsAsync<ParquetFormatException>(async () => await scan.MoveNextAsync());
+        Assert.Equal(0, error.ColumnOrdinal);
+        Assert.Equal(1, error.PageOrdinal);
     }
 
     [Fact]
@@ -184,13 +229,26 @@ public sealed class ScholarweaveReaderTests
 #endif
 
     private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing) =>
-        RepeatedFixture(v2, malformed, zstandard, trailing, ["versions"]);
+        RepeatedFixture(v2, malformed, zstandard, trailing, ["versions"], null);
 
-    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns)
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue)
     {
         byte[] repetitions = [2, 0, 2, 1, 8, 0];
-        byte[] definitions = [2, malformed ? (byte)0 : (byte)4, 2, 3, 2, 0, 2, 1, 2, 2, 2, 4];
+        byte[] definitions = [2, malformed && dictionaryValue is null ? (byte)0 : (byte)4, 2, 3, 2, 0, 2, 1, 2, 2, 2, 4];
         byte[] values = [2, 0, 0, 0, (byte)'v', (byte)'1', 0, 0, 0, 0];
+        var blocks = dictionaryValue is null ? 1 : 16;
+        var dataEncoding = ParquetEncoding.Plain;
+        byte[] dictionaryPage = [];
+        if (dictionaryValue is not null)
+        {
+            repetitions = Enumerable.Repeat(repetitions, blocks).SelectMany(static level => level).ToArray();
+            definitions = Enumerable.Repeat(definitions, blocks).SelectMany(static level => level).ToArray();
+            // Two values per block repeat index zero in one width-zero RLE run.
+            var run = checked((byte)(4 * blocks));
+            values = malformed ? [1, run, 1] : [0, run];
+            dataEncoding = ParquetEncoding.RunLengthDictionary;
+            dictionaryPage = MakeDictionaryPage(dictionaryValue);
+        }
         byte[] levels = v2 ? [.. repetitions, .. definitions] :
             [(byte)repetitions.Length, 0, 0, 0, .. repetitions, (byte)definitions.Length, 0, 0, 0, .. definitions];
         byte[] raw = [.. levels, .. values];
@@ -214,19 +272,19 @@ public sealed class ScholarweaveReaderTests
         page.StructField(ref field, v2 ? (short)8 : (short)5, () =>
         {
             short data = 0;
-            page.Int32Field(ref data, 1, 6);
+            page.Int32Field(ref data, 1, 6 * blocks);
             if (v2)
             {
-                page.Int32Field(ref data, 2, 4);
-                page.Int32Field(ref data, 3, 5);
-                page.Int32Field(ref data, 4, (int)ParquetEncoding.Plain);
+                page.Int32Field(ref data, 2, 4 * blocks);
+                page.Int32Field(ref data, 3, 5 * blocks);
+                page.Int32Field(ref data, 4, (int)dataEncoding);
                 page.Int32Field(ref data, 5, definitions.Length);
                 page.Int32Field(ref data, 6, repetitions.Length);
                 page.BooleanField(ref data, 7, zstandard);
             }
             else
             {
-                page.Int32Field(ref data, 2, (int)ParquetEncoding.Plain);
+                page.Int32Field(ref data, 2, (int)dataEncoding);
                 page.Int32Field(ref data, 3, (int)ParquetEncoding.RunLength);
                 page.Int32Field(ref data, 4, (int)ParquetEncoding.RunLength);
             }
@@ -235,6 +293,8 @@ public sealed class ScholarweaveReaderTests
         page.Stop();
         var header = page.ToArray();
         var copies = trailing && !zstandard ? 2 : 1;
+        var uncompressedChunkLength = dictionaryPage.Length + (header.Length + raw.Length) * copies;
+        var serializedChunkLength = dictionaryPage.Length + (header.Length + stored.Length) * copies;
 
         var footer = new CompactTestWriter();
         field = 0;
@@ -250,7 +310,7 @@ public sealed class ScholarweaveReaderTests
                 Element("version", ParquetRepetition.Optional, null);
             }
         });
-        footer.Int64Field(ref field, 3, 5 * copies);
+        footer.Int64Field(ref field, 3, 5 * blocks * copies);
         footer.ListField(ref field, 4, CompactTestType.Struct, 1, () =>
         {
             short group = 0;
@@ -264,20 +324,25 @@ public sealed class ScholarweaveReaderTests
                     {
                         short metadata = 0;
                         footer.Int32Field(ref metadata, 1, (int)ParquetPhysicalType.ByteArray);
-                        footer.Int32ListField(ref metadata, 2, [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLength]);
+                        footer.Int32ListField(ref metadata, 2, dictionaryPage.Length == 0
+                            ? [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLength]
+                            : [(int)ParquetEncoding.Plain, (int)ParquetEncoding.RunLength, (int)dataEncoding]);
                         footer.StringListField(ref metadata, 3, [columns[index], "list", "item", "version"]);
                         footer.Int32Field(ref metadata, 4, zstandard ? (int)ParquetCompressionCodec.Zstandard : 0);
-                        footer.Int64Field(ref metadata, 5, 6 * copies);
-                        footer.Int64Field(ref metadata, 6, (header.Length + raw.Length) * copies);
-                        footer.Int64Field(ref metadata, 7, (header.Length + stored.Length) * copies);
-                        footer.Int64Field(ref metadata, 9, 4L + index * (header.Length + stored.Length) * copies);
+                        footer.Int64Field(ref metadata, 5, 6 * blocks * copies);
+                        footer.Int64Field(ref metadata, 6, uncompressedChunkLength);
+                        footer.Int64Field(ref metadata, 7, serializedChunkLength);
+                        var chunkStart = 4L + index * serializedChunkLength;
+                        footer.Int64Field(ref metadata, 9, chunkStart + dictionaryPage.Length);
+                        if (dictionaryPage.Length != 0)
+                            footer.Int64Field(ref metadata, 11, chunkStart);
                         footer.Stop();
                     });
                     footer.Stop();
                 }
             });
-            footer.Int64Field(ref group, 2, (header.Length + raw.Length) * copies * columns.Length);
-            footer.Int64Field(ref group, 3, 5 * copies);
+            footer.Int64Field(ref group, 2, uncompressedChunkLength * columns.Length);
+            footer.Int64Field(ref group, 3, 5 * blocks * copies);
             footer.Stop();
         });
         footer.Stop();
@@ -286,15 +351,39 @@ public sealed class ScholarweaveReaderTests
         BinaryPrimitives.WriteInt32LittleEndian(tail, metadataBytes.Length);
         using var file = new MemoryStream();
         file.Write("PAR1"u8);
-        for (var pageIndex = 0; pageIndex < columns.Length * copies; pageIndex++)
+        foreach (var column in columns)
         {
-            file.Write(header);
-            file.Write(stored);
+            file.Write(dictionaryPage);
+            for (var copy = 0; copy < copies; copy++)
+            {
+                file.Write(header);
+                file.Write(stored);
+            }
         }
         file.Write(metadataBytes);
         file.Write(tail);
         file.Write("PAR1"u8);
         return file.ToArray();
+
+        static byte[] MakeDictionaryPage(byte[] value)
+        {
+            var dictionary = new CompactTestWriter();
+            short field = 0;
+            dictionary.Int32Field(ref field, 1, 2);
+            dictionary.Int32Field(ref field, 2, value.Length + sizeof(int));
+            dictionary.Int32Field(ref field, 3, value.Length + sizeof(int));
+            dictionary.StructField(ref field, 7, () =>
+            {
+                short detail = 0;
+                dictionary.Int32Field(ref detail, 1, 1);
+                dictionary.Int32Field(ref detail, 2, (int)ParquetEncoding.Plain);
+                dictionary.Stop();
+            });
+            dictionary.Stop();
+            var length = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(length, value.Length);
+            return [.. dictionary.ToArray(), .. length, .. value];
+        }
 
         void Element(string name, ParquetRepetition? repetition, int? children)
         {

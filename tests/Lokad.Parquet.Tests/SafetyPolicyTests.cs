@@ -314,6 +314,12 @@ public sealed class SafetyPolicyTests
                 "binary dictionary lookup without transferring dictionary ownership",
             ["Lokad.Parquet.Internal.RepeatedBinaryPage.Decode"] =
                 "bounded repeated level and binary page decoding behind the scan cursor",
+            ["Lokad.Parquet.Internal.RepeatedBinaryPage.FitBatch"] =
+                "measure a repeated batch from the page's encoded values before renting output buffers",
+            ["Lokad.Parquet.Internal.RepeatedBinaryPage.MaterializeSlice"] =
+                "materialize selected repeated rows from page-owned storage",
+            ["Lokad.Parquet.Internal.RepeatedBinaryPage.CopySlice"] =
+                "align an already materialized repeated column in a projected batch",
             ["Lokad.Parquet.Internal.ScanDictionaryDecoder.ExpandValues"] =
                 "primitive dictionary expansion shared by the five fixed-width layouts",
             ["Lokad.Parquet.Internal.RleBitPackedHybridDecoder.Decode"] =

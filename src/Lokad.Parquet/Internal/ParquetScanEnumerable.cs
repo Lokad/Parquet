@@ -727,9 +727,15 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         var rowCount = valueCount;
                         if (_repeatedDefinition != 0)
                         {
-                            _pageRepeatedBinary = RepeatedBinaryPage.Decode(header, decodedMemory.Span, valueCount,
+                            _pageRepeatedBinary = RepeatedBinaryPage.Decode(header, decodedMemory, valueCount,
                                 _column.SchemaElement.MaximumDefinitionLevel, _repeatedDefinition, plan.DictionaryEncoded,
                                 _dictionaryDecoder, _file.Options, _memoryBudget, CurrentPageLocation(), _cancellationToken);
+                            if (!plan.DictionaryEncoded && decodedPayload is not null)
+                            {
+                                // Plain value positions refer into this page's serialized bytes.
+                                _pagePayloadLease.SetOwned(decodedPayload);
+                                decodedPayload = null;
+                            }
                             rowCount = _pageRepeatedBinary.Rows.Length - 1;
                             if (rowCount > _plan.RowGroup.RowCount - _rowsSeenInGroup)
                                 throw PageFormat("Repeated data pages contain more rows than the row group declares.");
@@ -868,7 +874,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                             ParquetPhysicalType.Double => CreatePrimitiveBatch<double>(
                                 candidate, sourceIndex, count, sizeof(double), PlainDecoder.DecodeDouble),
                             ParquetPhysicalType.ByteArray when _pageRepeatedBinary is not null =>
-                                CreateRepeatedBinaryBatch(_pageRepeatedBinary, candidate, sourceIndex, count),
+                                CreateRepeatedBinaryBatch(_pageRepeatedBinary, candidate, sourceIndex, ref emittedCount),
                             ParquetPhysicalType.ByteArray => CreateBinaryBatch(
                                 candidate, sourceIndex, ref emittedCount),
                             ParquetPhysicalType.FixedLengthByteArray => CreateFixedLengthByteArrayBatch(
@@ -886,15 +892,14 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                 }
             }
 
-            DecodedColumnBatch CreateRepeatedBinaryBatch(RepeatedBinaryPage page, long candidate, int sourceIndex, int count)
+            DecodedColumnBatch CreateRepeatedBinaryBatch(RepeatedBinaryPage page, long candidate, int sourceIndex, ref int count)
             {
                 var lifetime = new BatchLifetime();
+                var maximumBytes = _file.Options.MaximumBinaryBatchBytes;
+                var targetBytes = Math.Min(maximumBytes, _targetBinaryBatchBytes);
+                var payloadBytes = page.FitBatch(sourceIndex, ref count, maximumBytes, targetBytes, _cancellationToken);
                 var rowOffsets = page.Rows.Span;
                 var levels = page.Definitions.Span;
-                var valueOffsets = page.Values.Span;
-                if (valueOffsets[rowOffsets[sourceIndex + count]] - valueOffsets[rowOffsets[sourceIndex]] >
-                    _file.Options.MaximumBinaryBatchBytes)
-                    throw new ParquetLimitExceededException("A repeated binary batch exceeds the configured binary batch limit.", CurrentPageLocation());
                 var owners = new IDisposable[5];
                 var ownerCount = 0;
                 try
@@ -923,8 +928,8 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         }
                     }
                     var validity = new ParquetValidity(lifetime, count, rowValidity, rowValidity.IsEmpty);
-                    var column = RepeatedBinaryPage.CopySlice(_column, page.Rows, page.Definitions, page.Values, page.Payload,
-                        sourceIndex, count, lifetime, validity, _memoryBudget, owners, ref ownerCount, _cancellationToken);
+                    var column = page.MaterializeSlice(_column, sourceIndex, count, payloadBytes,
+                        lifetime, validity, _memoryBudget, owners, ref ownerCount, _cancellationToken);
                     return new DecodedColumnBatch(checked(_plan.RowGroup.RowOffset + candidate), _plan.RowGroup.Ordinal,
                         candidate, count, column, lifetime, owners);
                 }
