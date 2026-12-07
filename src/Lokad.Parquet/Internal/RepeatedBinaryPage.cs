@@ -4,20 +4,24 @@ using System.Numerics;
 namespace Lokad.Parquet.Internal;
 
 // One repeated ancestor, with independent row and entry counts. Every supported
-// page begins at a row boundary. Positions hold dictionary indices or offsets
-// into the original PLAIN bytes, with -1 for entries without a value.
+// page begins at a row boundary. Positions hold dictionary indices, offsets
+// into the original PLAIN bytes, or end offsets into a compact PLAIN payload.
 internal sealed class RepeatedBinaryPage(
     PooledArrayOwner<int> rows,
     PooledArrayOwner<byte> definitions,
     PooledArrayOwner<int> positions,
     ReadOnlyMemory<byte> plainPayload,
+    PooledArrayOwner<byte>? compactPayload,
     ScanDictionaryDecoder? dictionary,
     ParquetErrorLocation location) : IDisposable
 {
     internal ReadOnlyMemory<int> Rows => rows.Memory;
     internal ReadOnlyMemory<byte> Definitions => definitions.Memory;
+    internal bool RetainsPlainPayload => !plainPayload.IsEmpty;
 
-    public void Dispose() => OwnerDisposal.DisposeAll([rows, definitions, positions]);
+    public void Dispose() => OwnerDisposal.DisposeAll(compactPayload is null
+        ? [rows, definitions, positions]
+        : [rows, definitions, positions, compactPayload]);
 
     internal int FitBatch(int sourceOffset, ref int count, int maximumBytes, long targetBytes, CancellationToken cancellationToken)
     {
@@ -77,7 +81,13 @@ internal sealed class RepeatedBinaryPage(
 
     private ReadOnlySpan<byte> GetValue(int entry)
     {
-        var position = positions.Memory.Span[entry];
+        var offsets = positions.Memory.Span;
+        var position = offsets[entry];
+        if (compactPayload is not null)
+        {
+            var start = entry == 0 ? 0 : offsets[entry - 1];
+            return compactPayload.Memory.Span[start..position];
+        }
         if (position < 0)
             return ReadOnlySpan<byte>.Empty;
         if (dictionary is not null)
@@ -153,6 +163,7 @@ internal sealed class RepeatedBinaryPage(
         int maxDefinition,
         int repeatedDefinition,
         bool dictionaryEncoded,
+        int ownedPageCapacity,
         ScanDictionaryDecoder dictionary,
         ParquetReaderOptions options,
         ParquetScanMemoryBudget budget,
@@ -222,6 +233,8 @@ internal sealed class RepeatedBinaryPage(
         PooledArrayOwner<int>? rowOffsets = null;
         PooledArrayOwner<byte>? levelBytes = null;
         PooledArrayOwner<int>? positions = null;
+        PooledArrayOwner<byte>? compact = null;
+        var compactBytes = 0;
         try
         {
             rowOffsets = PooledArrayOwner<int>.Rent(checked(rowCount + 1), budget);
@@ -247,8 +260,35 @@ internal sealed class RepeatedBinaryPage(
             indices?.Dispose();
             defs.Dispose();
             reps.Dispose();
+            if (!dictionaryEncoded && ownedPageCapacity != 0 && compactBytes <= ownedPageCapacity / 2)
+            {
+                // A compact copy can release the larger opaque page before
+                // the other projected columns need their page buffers.
+                try { compact = PooledArrayOwner<byte>.Rent(compactBytes, budget); }
+                catch (ParquetLimitExceededException) { }
+                if (compact is not null)
+                {
+                    var entries = positions.Memory.Span;
+                    var output = compact.Memory.Span;
+                    var written = 0;
+                    for (var entry = 0; entry < entries.Length; entry++)
+                    {
+                        if ((entry & 1023) == 0)
+                            cancellationToken.ThrowIfCancellationRequested();
+                        var position = entries[entry];
+                        if (position >= 0)
+                        {
+                            var raw = decoded.Span[position..];
+                            var length = BinaryPrimitives.ReadInt32LittleEndian(raw);
+                            raw.Slice(sizeof(int), length).CopyTo(output[written..]);
+                            written += length;
+                        }
+                        entries[entry] = written;
+                    }
+                }
+            }
             return new RepeatedBinaryPage(rowOffsets, levelBytes, positions,
-                dictionaryEncoded ? ReadOnlyMemory<byte>.Empty : decoded,
+                dictionaryEncoded || compact is not null ? ReadOnlyMemory<byte>.Empty : decoded, compact,
                 dictionaryEncoded ? dictionary : null, location);
         }
         catch
@@ -256,6 +296,7 @@ internal sealed class RepeatedBinaryPage(
             try { rowOffsets?.Dispose(); } catch (Exception) { }
             try { levelBytes?.Dispose(); } catch (Exception) { }
             try { positions?.Dispose(); } catch (Exception) { }
+            try { compact?.Dispose(); } catch (Exception) { }
             throw;
         }
 
@@ -289,6 +330,7 @@ internal sealed class RepeatedBinaryPage(
                 throw new ParquetFormatException("A PLAIN repeated BYTE_ARRAY length is invalid.", location);
             if (length > options.MaximumBinaryValueBytes)
                 throw new ParquetLimitExceededException("A repeated BYTE_ARRAY value exceeds the configured byte limit.", location);
+            compactBytes += length;
             input = input[length..];
             return position;
         }

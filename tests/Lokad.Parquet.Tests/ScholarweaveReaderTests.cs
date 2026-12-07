@@ -78,6 +78,32 @@ public sealed class ScholarweaveReaderTests
     }
 
     [Fact]
+    public async Task RepeatedPlainProjectionReleasesOversizedOpaquePageBuffers()
+    {
+        using var tracker = new PoolTracker();
+        var fixture = RepeatedFixture(v2: true, malformed: false, zstandard: false, trailing: false,
+            ["a", "b", "c", "d"], null, 128);
+        using var source = new MemoryStream(fixture, writable: false);
+        await using var file = await ParquetFile.OpenAsync(source, ParquetSourceOwnership.Caller,
+            new ParquetReaderOptions { MaximumScanPooledBytes = 55000 }, CancellationToken.None);
+        var scan = new ParquetScanOptions(file.Metadata.Schema.Columns, null, null, 5);
+        var rows = 0;
+        var payloadBytes = 0;
+        await foreach (var batch in file.ScanAsync(scan))
+        {
+            using (batch)
+            {
+                Assert.Equal(rows, batch.RowOffset);
+                rows += batch.RowCount;
+                foreach (var column in batch.Columns)
+                    payloadBytes += Assert.IsType<ParquetRepeatedBinaryColumnBatch>(column).Payload.Length;
+            }
+        }
+        Assert.Equal(640, rows);
+        Assert.Equal(1024, payloadBytes);
+    }
+
+    [Fact]
     public async Task LargerInlineStatisticsHeaderLimitIsOptInAndBounded()
     {
         const int maximum = 64 * 1024 * 1024;
@@ -231,18 +257,25 @@ public sealed class ScholarweaveReaderTests
     private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing) =>
         RepeatedFixture(v2, malformed, zstandard, trailing, ["versions"], null);
 
-    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue)
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue) =>
+        RepeatedFixture(v2, malformed, zstandard, trailing, columns, dictionaryValue, dictionaryValue is null ? 1 : 16);
+
+    private static byte[] RepeatedFixture(bool v2, bool malformed, bool zstandard, bool trailing, string[] columns, byte[]? dictionaryValue, int blocks)
     {
         byte[] repetitions = [2, 0, 2, 1, 8, 0];
         byte[] definitions = [2, malformed && dictionaryValue is null ? (byte)0 : (byte)4, 2, 3, 2, 0, 2, 1, 2, 2, 2, 4];
         byte[] values = [2, 0, 0, 0, (byte)'v', (byte)'1', 0, 0, 0, 0];
-        var blocks = dictionaryValue is null ? 1 : 16;
         var dataEncoding = ParquetEncoding.Plain;
         byte[] dictionaryPage = [];
-        if (dictionaryValue is not null)
+        if (blocks > 1)
         {
             repetitions = Enumerable.Repeat(repetitions, blocks).SelectMany(static level => level).ToArray();
             definitions = Enumerable.Repeat(definitions, blocks).SelectMany(static level => level).ToArray();
+            if (dictionaryValue is null)
+                values = Enumerable.Repeat(values, blocks).SelectMany(static value => value).ToArray();
+        }
+        if (dictionaryValue is not null)
+        {
             // Two values per block repeat index zero in one width-zero RLE run.
             var run = checked((byte)(4 * blocks));
             values = malformed ? [1, run, 1] : [0, run];

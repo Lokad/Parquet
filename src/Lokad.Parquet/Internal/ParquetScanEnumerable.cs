@@ -729,8 +729,9 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         {
                             _pageRepeatedBinary = RepeatedBinaryPage.Decode(header, decodedMemory, valueCount,
                                 _column.SchemaElement.MaximumDefinitionLevel, _repeatedDefinition, plan.DictionaryEncoded,
-                                _dictionaryDecoder, _file.Options, _memoryBudget, CurrentPageLocation(), _cancellationToken);
-                            if (!plan.DictionaryEncoded && decodedPayload is not null)
+                                decodedPayload?.Array.Length ?? 0, _dictionaryDecoder, _file.Options, _memoryBudget,
+                                CurrentPageLocation(), _cancellationToken);
+                            if (_pageRepeatedBinary.RetainsPlainPayload && decodedPayload is not null)
                             {
                                 // Plain value positions refer into this page's serialized bytes.
                                 _pagePayloadLease.SetOwned(decodedPayload);
