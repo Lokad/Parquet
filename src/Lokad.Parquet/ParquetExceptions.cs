@@ -94,6 +94,9 @@ public sealed class ParquetLimitExceededException : ParquetException
     internal ParquetLimitExceededException(string message, ParquetErrorLocation location)
         : base(message, null, location.ByteOffset, location.RowGroupOrdinal, location.ColumnOrdinal, location.PageOrdinal) { }
 
+    internal ParquetLimitExceededException(string message, Exception innerException, ParquetErrorLocation location)
+        : base(message, innerException, location.ByteOffset, location.RowGroupOrdinal, location.ColumnOrdinal, location.PageOrdinal) { }
+
     internal ParquetLimitExceededException(string message)
         : base(message, null, null, null, null, null) { }
 

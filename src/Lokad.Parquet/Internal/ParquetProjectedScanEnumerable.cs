@@ -438,13 +438,21 @@ internal sealed class ParquetProjectedScanEnumerable : IAsyncEnumerable<ParquetB
                             transferredAny = true;
                             continue;
                         }
-                        columns[index] = CopyColumn(
-                            source.Column,
-                            _sourceOffsets[index],
-                            rowCount,
-                            lifetime,
-                            ownerStore,
-                            ref ownerCount);
+                        try
+                        {
+                            columns[index] = CopyColumn(
+                                source.Column,
+                                _sourceOffsets[index],
+                                rowCount,
+                                lifetime,
+                                ownerStore,
+                                ref ownerCount);
+                        }
+                        catch (ParquetLimitExceededException exception) when (exception.ColumnOrdinal is null && rowCount == 1)
+                        {
+                            throw new ParquetLimitExceededException($"Aligning a projected column batch failed. {exception.Message}", exception,
+                                ParquetErrorLocation.AtRowGroupColumn(rowGroupOrdinal, source.Column.Column.Ordinal));
+                        }
                     }
                     if (transferredAny)
                         sourceBatchDisposition = SourceBatchDisposition.Mixed;

@@ -37,6 +37,10 @@ public sealed class OwnershipAndMutationTests
             await foreach (var batch in file.ScanAsync(new([file.Metadata.Schema.Columns[0]])))
                 batch.Dispose();
         });
+        Assert.Equal(0, failure.RowGroupOrdinal);
+        Assert.Equal(0, failure.ColumnOrdinal);
+        Assert.Equal(0, failure.PageOrdinal);
+        Assert.Equal(file.Metadata.RowGroups[0].Columns[0].DataPageOffset, failure.ByteOffset);
         Assert.Contains("needs 64 bytes", failure.Message, StringComparison.Ordinal);
         Assert.InRange(tracker.PeakOutstandingBytes, 0, 63);
     }

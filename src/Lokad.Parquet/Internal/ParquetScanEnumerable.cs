@@ -249,6 +249,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
         private long _entriesSeenInGroup;
         private long _accumulatedUncompressedBytes;
         private int _pageOrdinal;
+        private long _batchPageOffset;
         // Fixed-width raw payload lease: an owned pool buffer or borrowed immutable memory. Kind distinguishes empty borrowed from none.
         private PagePayloadLease _pagePayloadLease;
         private PooledValueLease _pageValues;
@@ -396,7 +397,14 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         }
                     }
 
-                    await LoadNextPageAsync().ConfigureAwait(false);
+                    try
+                    {
+                        await LoadNextPageAsync().ConfigureAwait(false);
+                    }
+                    catch (ParquetLimitExceededException exception) when (exception.ColumnOrdinal is null)
+                    {
+                        throw new ParquetLimitExceededException($"Loading a page failed. {exception.Message}", exception, CurrentPageLocation());
+                    }
                 }
             }
             catch (OperationCanceledException) when (_file.IsDisposed)
@@ -830,6 +838,7 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                         _pageValueCount = batchRowCount;
                         _pageValueIndex = 0;
                         _pageRowOffset = checked(_rowsSeenInGroup + batchRowStart);
+                        _batchPageOffset = _pageOffset;
                         _rowsSeenInGroup = checked(_rowsSeenInGroup + rowCount);
                         _pageOffset = nextPageOffset;
                         _pageOrdinal++;
@@ -893,6 +902,11 @@ internal sealed class ParquetScanEnumerable : IAsyncEnumerable<ParquetBatch>
                     catch (ParquetLimitExceededException) when (count > 1)
                     {
                         count = (count + 1) >> 1;
+                    }
+                    catch (ParquetLimitExceededException exception) when (exception.ColumnOrdinal is null)
+                    {
+                        throw new ParquetLimitExceededException($"Materializing a column batch failed. {exception.Message}", exception,
+                            ParquetErrorLocation.AtPage(_batchPageOffset, _plan.RowGroup.Ordinal, _column.Ordinal, _pageOrdinal - 1));
                     }
                 }
             }
