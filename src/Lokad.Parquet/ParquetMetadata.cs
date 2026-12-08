@@ -235,7 +235,12 @@ public sealed class ParquetColumn
     /// <summary>Gets the complete schema path.</summary>
     public IReadOnlyList<string> Path => SchemaElement.Path;
 
-    /// <summary>Gets whether Core 0.1 can scan this leaf based on schema eligibility. A readable leaf can still fail at scan time when a chunk selects an unsupported codec or encoding.</summary>
+    /// <summary>Gets whether the reader supports scanning this leaf's schema.</summary>
+    /// <remarks>
+    /// A readable leaf can still fail at scan time if a chunk uses an unsupported codec or encoding.
+    /// Scalar consumers can select leaves whose <see cref="ParquetSchemaElement.MaximumRepetitionLevel"/>
+    /// is zero. Readable repeated leaves yield <see cref="ParquetRepeatedBinaryColumnBatch"/>.
+    /// </remarks>
     public bool IsReadable { get; }
 
     /// <summary>Gets why this leaf is not readable, or null when readable.</summary>
