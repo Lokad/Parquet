@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0 (unreleased)
+## 0.3.0 - 2026-12-08
 
 - Read Zstandard-compressed dictionary and data pages on .NET 11 using the
   standard runtime decoder.
