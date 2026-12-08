@@ -13,8 +13,8 @@
     <Description>A dependency-free Parquet library for projected reads and flat Snappy-compressed writes on .NET 10 and .NET 11.</Description>
     <Authors>Lokad</Authors>
     <Company>Lokad</Company>
-    <Version>0.2.0</Version>
-    <AssemblyVersion>0.2.0</AssemblyVersion>
+    <Version>0.3.0</Version>
+    <AssemblyVersion>0.3.0</AssemblyVersion>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseFile>LICENSE.txt</PackageLicenseFile>
     <PackageIcon>icon.png</PackageIcon>

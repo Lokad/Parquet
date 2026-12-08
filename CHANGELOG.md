@@ -1,12 +1,23 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (unreleased)
 
-- Read Zstandard pages on .NET 11 using the standard runtime decoder.
-- Project nested BYTE_ARRAY leaves with one repeated group into row-aligned
-  batches with definition levels and byte offsets.
-- Materialize flat dictionary-encoded BYTE_ARRAY values per batch to reduce
-  pooled memory use during wide projected scans.
+- Read Zstandard-compressed dictionary and data pages on .NET 11 using the
+  standard runtime decoder.
+- Project nested BYTE_ARRAY leaves with one repeated ancestor as row-aligned
+  `ParquetRepeatedBinaryColumnBatch` instances with definition levels and offsets.
+- Reduce pooled memory for wide scans by materializing dictionary-encoded binary
+  values per batch and retaining only selected rows from flat PLAIN BYTE_ARRAY
+  pages. Cap source batch sizes before aligning projected columns.
+- Decode projected Snappy PLAIN pages of required INT32, INT64, FLOAT, and
+  DOUBLE values across batches when retaining copy history saves pooled memory.
+- Reserve rounded buffer capacity before renting, reclaim idle buffers under
+  pressure, and attach byte counts and scan locations to pooled-memory errors.
+- Check cancellation during scan planning and between Zstandard decode chunks.
+  Reject unknown repetition modes in projected schema paths and empty bit-packed
+  runs.
+- Allow callers to opt in to page headers up to 64 MiB with
+  `ParquetReaderOptions.MaximumPageHeaderBytes`.
 
 ## 0.2.0 - 2026-11-19
 
