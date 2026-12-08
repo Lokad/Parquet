@@ -18,6 +18,8 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      TEST_LOG_DIRECTORY: artifacts/logs
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -42,13 +44,16 @@ jobs:
       - name: Release test, vector lane
         shell: pwsh
         run: |
-          ./test.ps1 -Configuration Release -SkipBuild | Tee-Object -FilePath test-vector.log
+          New-Item -ItemType Directory -Path $env:TEST_LOG_DIRECTORY -Force | Out-Null
+          $logPath = Join-Path $env:TEST_LOG_DIRECTORY "test-vector.log"
+          ./test.ps1 -Configuration Release -SkipBuild | Tee-Object -FilePath $logPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Release test, forced-scalar lane
         shell: pwsh
         run: |
-          ./test.ps1 -Configuration Release -ForceScalar -SkipBuild | Tee-Object -FilePath test-scalar.log
+          $logPath = Join-Path $env:TEST_LOG_DIRECTORY "test-scalar.log"
+          ./test.ps1 -Configuration Release -ForceScalar -SkipBuild | Tee-Object -FilePath $logPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Format check
@@ -104,7 +109,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: test-logs-${{ matrix.os }}
-          path: test-*.log
+          path: ${{ env.TEST_LOG_DIRECTORY }}/test-*.log
 
       - name: Publish package
         uses: actions/upload-artifact@v4

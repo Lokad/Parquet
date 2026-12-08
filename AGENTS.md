@@ -52,4 +52,6 @@ native Linux filesystem for the source, build output, and artifacts.
 
 ## CI
 
+Keep captured test and build logs under `artifacts/logs/`.
+
 Anonymous GitHub API calls are capped at 60/hour: space CI status checks minutes apart, never poll in a tight loop.
